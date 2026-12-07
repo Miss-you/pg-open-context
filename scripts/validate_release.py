@@ -1,0 +1,235 @@
+#!/usr/bin/env python3
+"""Fail-closed validator for pg-open-context public repo integrity, rights, and release-manifest.json."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import build_index
+
+MANIFEST_PATH = ROOT / "release-manifest.json"
+REQUIRED_CATALOG_FIELDS = (
+    "id",
+    "slug",
+    "source_family",
+    "source_type",
+    "title",
+    "author",
+    "speaker_id",
+    "stance_weight",
+    "data_layer",
+    "source_url",
+    "published_at",
+    "published_at_precision",
+    "snapshot_at",
+    "source_snapshot_sha256",
+    "content_sha256",
+    "word_count",
+    "footnote_count",
+    "license",
+)
+FORBIDDEN_CATALOG_KEYS = {"body", "text", "full_text", "snippet", "excerpt", "footnotes"}
+VALID_PRECISIONS = {"day", "month", "year", "unknown"}
+SHA256_RE = re.compile(r"^[a-f0-9]{64}$")
+
+SECRET_PATTERNS = {
+    "Google API key": re.compile(r"AIza[0-9A-Za-z_-]{30,}"),
+    "GitHub token": re.compile(r"gh[pousr]_[0-9A-Za-z]{20,}"),
+    "Bearer token": re.compile(r"Bearer\s+[A-Za-z0-9._-]{20,}"),
+    "generic secret": re.compile(
+        r"(?i)(?:api[_-]?key|access[_-]?token|client[_-]?secret|password)\s*[:=]\s*['\"][^'\"]{8,}"
+    ),
+}
+
+FORBIDDEN_TRACKED_PREFIXES = ("corpus/", "data/")
+FORBIDDEN_TRACKED_FILES = {".mcp.json", ".mcp.local.json", ".env"}
+
+PUBLIC_SCAN_DIRS = ("catalog", "config", "context", "docs", "index", "scripts", "mcp_server", "tests", "LICENSES")
+PUBLIC_ROOT_FILES = ("README.md", "INDEX.md", "LICENSE", "LICENSE.md", "AGENTS.md", ".gitignore")
+
+
+def sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def license_for_path(rel: str) -> str:
+    if rel.startswith(("catalog/", "config/", "index/")) or rel == "INDEX.md":
+        return "CC0-1.0"
+    if rel.startswith("context/"):
+        return "CC-BY-4.0"
+    return "MIT"
+
+
+def public_files(root: Path = ROOT) -> list[str]:
+    found: set[str] = set()
+    for name in PUBLIC_ROOT_FILES:
+        if (root / name).is_file():
+            found.add(name)
+    for folder in PUBLIC_SCAN_DIRS:
+        base = root / folder
+        if not base.is_dir():
+            continue
+        for path in base.rglob("*"):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(root).as_posix()
+            if "__pycache__" in rel or rel.endswith((".pyc", ".pyo", ".DS_Store")):
+                continue
+            found.add(rel)
+    return sorted(found)
+
+
+def validate_git_red_lines(errors: list[str], root: Path = ROOT) -> None:
+    if not (root / ".git").exists():
+        return
+    proc = subprocess.run(
+        ["git", "ls-files"],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        errors.append(f"git ls-files failed: {proc.stderr.strip()}")
+        return
+    for rel in proc.stdout.splitlines():
+        if rel in FORBIDDEN_TRACKED_FILES or rel.startswith(FORBIDDEN_TRACKED_PREFIXES):
+            errors.append(f"RED LINE VIOLATION: forbidden local/copyrighted file is git-tracked: {rel}")
+
+
+def validate_secrets(files: list[str], errors: list[str], root: Path = ROOT) -> None:
+    for rel in files:
+        if rel == "scripts/validate_release.py":
+            continue
+        try:
+            text = (root / rel).read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue
+        for label, pattern in SECRET_PATTERNS.items():
+            if pattern.search(text):
+                errors.append(f"{rel}: matched potential secret ({label})")
+
+
+def validate_catalog(errors: list[str], root: Path = ROOT) -> dict[str, int]:
+    catalog_path = root / "catalog" / "essays.jsonl"
+    if not catalog_path.is_file():
+        errors.append("catalog/essays.jsonl is missing")
+        return {"essays_catalog": 0}
+
+    seen_ids: set[str] = set()
+    rows: list[dict] = []
+    for lineno, line in enumerate(catalog_path.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError as exc:
+            errors.append(f"catalog/essays.jsonl:{lineno}: invalid JSON ({exc})")
+            continue
+        rows.append(row)
+
+        for key in REQUIRED_CATALOG_FIELDS:
+            if key not in row:
+                errors.append(f"catalog/essays.jsonl:{lineno}: missing required field '{key}'")
+        forbidden = FORBIDDEN_CATALOG_KEYS.intersection(row)
+        if forbidden:
+            errors.append(f"catalog/essays.jsonl:{lineno}: forbidden full-text keys present: {sorted(forbidden)}")
+
+        rid = str(row.get("id", ""))
+        if rid in seen_ids:
+            errors.append(f"catalog/essays.jsonl:{lineno}: duplicate id '{rid}'")
+        seen_ids.add(rid)
+
+        if row.get("data_layer") != "structured":
+            errors.append(f"{rid}: catalog row data_layer must be 'structured'")
+        if row.get("published_at_precision") not in VALID_PRECISIONS:
+            errors.append(f"{rid}: invalid published_at_precision '{row.get('published_at_precision')}'")
+        if not SHA256_RE.match(str(row.get("source_snapshot_sha256", ""))):
+            errors.append(f"{rid}: invalid source_snapshot_sha256")
+        if not SHA256_RE.match(str(row.get("content_sha256", ""))):
+            errors.append(f"{rid}: invalid content_sha256")
+        if not str(row.get("source_url", "")).startswith(("https://", "http://")):
+            errors.append(f"{rid}: invalid source_url")
+
+    return {
+        "essays_catalog": len(rows),
+        "essays_dated": sum(1 for r in rows if r.get("published_at")),
+        "essays_with_footnotes": sum(1 for r in rows if (r.get("footnote_count") or 0) > 0),
+        "essays_total_words": sum(int(r.get("word_count") or 0) for r in rows),
+    }
+
+
+def build_manifest(files: list[str], counts: dict[str, int], root: Path = ROOT) -> dict:
+    license_counts: dict[str, int] = {}
+    file_entries = []
+    for rel in files:
+        lic = license_for_path(rel)
+        license_counts[lic] = license_counts.get(lic, 0) + 1
+        file_entries.append({
+            "path": rel,
+            "bytes": (root / rel).stat().st_size,
+            "sha256": sha256_file(root / rel),
+            "license": lic,
+        })
+    return {
+        "schema_version": 1,
+        "repository": "pg-open-context",
+        "intended_visibility": "public",
+        "copyright_boundary": "Full texts in corpus/ and local indexes in data/ are strictly gitignored and excluded from this public release.",
+        "counts": counts,
+        "licenses": license_counts,
+        "files": file_entries,
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--write-manifest",
+        action="store_true",
+        help="Regenerate index pages and release-manifest.json",
+    )
+    args = parser.parse_args()
+
+    errors: list[str] = []
+    if args.write_manifest:
+        build_index.write_pages(ROOT)
+
+    validate_git_red_lines(errors, ROOT)
+    counts = validate_catalog(errors, ROOT)
+    build_index.validate_pages(errors, ROOT)
+
+    files = public_files(ROOT)
+    validate_secrets(files, errors, ROOT)
+
+    expected = build_manifest(files, counts, ROOT)
+    if args.write_manifest and not errors:
+        MANIFEST_PATH.write_text(json.dumps(expected, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    else:
+        if not MANIFEST_PATH.is_file():
+            errors.append("release-manifest.json is missing; run with --write-manifest")
+        else:
+            actual = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+            if actual != expected:
+                errors.append("release-manifest.json is stale; rerun with --write-manifest")
+
+    if errors:
+        print("Release validation failed:", file=sys.stderr)
+        for err in errors:
+            print(f"- {err}", file=sys.stderr)
+        raise SystemExit(1)
+
+    print(json.dumps({"status": "ok", "counts": counts, "public_files": len(files)}, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()
