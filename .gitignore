@@ -1,0 +1,22 @@
+# Local fetched source texts (copyright retained by Paul Graham / original authors)
+# Keep full-text snapshots local; do not redistribute full copyrighted essays in the public repo.
+corpus/essays/
+corpus/hn/
+corpus/interviews/
+
+# Local search indexes, embeddings and caches
+data/
+*.db
+*.sqlite
+*.sqlite3
+*.npy
+*.faiss
+
+# Python / OS artifacts
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.DS_Store
+.env
