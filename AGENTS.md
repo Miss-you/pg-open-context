@@ -40,3 +40,14 @@ New sessions should read [docs/project-brief.md](docs/project-brief.md) first to
 - Preserve stable IDs (`source_id`, chunk IDs) across rebuilds.
 - Generate counts and derived catalogs from data via scripts rather than hand-editing.
 - Verify any scraper, parser, or retrieval changes with automated tests under `tests/`.
+
+## Development Workflow & Skills
+
+- Unified verification gate: `./scripts/verify.sh` (runs Python unit tests, Go tests + `go vet`, and `scripts/validate_release.py`).
+- Git pre-commit guard: run `scripts/install-git-hooks.sh` once per clone to block accidental commits of `corpus/`, `data/`, `output/`, or `.mcp.json` and check `gofmt`.
+- Project automation skills live in `.agents/skills/` (symlinked under `.claude/skills/`):
+  - `pg-issue`: search duplicates, draft/triage/file GitHub issues
+  - `pg-dev`: ledger-driven requirement flow (`output/changes/<slug>/`) with stop gates, TDD, and review
+  - `pg-review`: triage, fix, and resolve PR review threads
+  - `pg-commit`: diff inspection, `./scripts/verify.sh`, red-line & credential scan
+  - `pg-pr`: draft, open, update, and merge PRs with explicit authorization

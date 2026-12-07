@@ -10,21 +10,75 @@
     "essays_total_words": 599838
   },
   "licenses": {
-    "MIT": 31,
+    "MIT": 42,
     "CC0-1.0": 6,
     "CC-BY-4.0": 1
   },
   "files": [
     {
+      "path": ".agents/skills/pg-commit/SKILL.md",
+      "bytes": 1802,
+      "sha256": "4f8a89330bc4580a4071b513ff4eb3e8c43a216a6b78df5722668960c5684047",
+      "license": "MIT"
+    },
+    {
+      "path": ".agents/skills/pg-dev/SKILL.md",
+      "bytes": 6822,
+      "sha256": "0feb2880b72a6c392a61fd8f689539268f969c17cb884eefdd794dbfcfc5c06a",
+      "license": "MIT"
+    },
+    {
+      "path": ".agents/skills/pg-dev/references/ledger-template.md",
+      "bytes": 5146,
+      "sha256": "82ee0d72c91971f4728a6c99cc4ceca4eeb049d4b218adc6cb933132fedae28b",
+      "license": "MIT"
+    },
+    {
+      "path": ".agents/skills/pg-issue/SKILL.md",
+      "bytes": 1952,
+      "sha256": "a38e7f397a3406deb83eb95d8dfd76b66bd8adebc51e0356ee0f519851a921d9",
+      "license": "MIT"
+    },
+    {
+      "path": ".agents/skills/pg-pr/SKILL.md",
+      "bytes": 2414,
+      "sha256": "06bb2d804b3f854a9586f0297aaee6e7fcf05f58907ffbed68e0413b0f0fdb16",
+      "license": "MIT"
+    },
+    {
+      "path": ".agents/skills/pg-review/SKILL.md",
+      "bytes": 1896,
+      "sha256": "0288843feee1837f2ac79e9866ae776deefa690c7e579013381846fe50ee22e1",
+      "license": "MIT"
+    },
+    {
+      "path": ".agents/skills/pg-review/references/github-review.md",
+      "bytes": 1593,
+      "sha256": "e3cb8d7d4d09af4c00f169d3f71c43c207c3d619cd33d5ee10576308d58eb5d4",
+      "license": "MIT"
+    },
+    {
+      "path": ".githooks/pre-commit",
+      "bytes": 1046,
+      "sha256": "78e748bbe1f6c95d9c013a364c654884b3480197ba6ff45c3fd9825ec7f6e7b9",
+      "license": "MIT"
+    },
+    {
       "path": ".gitignore",
-      "bytes": 435,
-      "sha256": "7a5930e10a246096bc7958f0de039cf746dddfdb172ae1bb98960855b61a6264",
+      "bytes": 443,
+      "sha256": "30b0db516d1d521a8e01bdb338e53fd2b18386e7a9efa539987e509813fc65e9",
       "license": "MIT"
     },
     {
       "path": "AGENTS.md",
-      "bytes": 3387,
-      "sha256": "afc5fda5477710a6cc29a6d184f1d778ec5296c71ede2ec639dab30cd1963fdd",
+      "bytes": 4208,
+      "sha256": "a9c546213d7b5b360c3aa7d745ff9847d4d565ef5bef2e5feeee0d7c66a5f153",
+      "license": "MIT"
+    },
+    {
+      "path": "CLAUDE.md",
+      "bytes": 11,
+      "sha256": "336cc4fbf19beaada7ccf9986414fa91851a8d7a07dfb3ccbe800a69eed0ab49",
       "license": "MIT"
     },
     {
@@ -208,6 +262,12 @@
       "license": "MIT"
     },
     {
+      "path": "scripts/install-git-hooks.sh",
+      "bytes": 1190,
+      "sha256": "6ed66d8080a5b76ebcecdea90c3f496d7c8d94f3dc61554c1ced4932efc60de8",
+      "license": "MIT"
+    },
+    {
       "path": "scripts/pg_parser.py",
       "bytes": 17229,
       "sha256": "e09b077b15916bd9a5edcc699ffcd83f0be5aaa08b1641e20c40a9b725424a98",
@@ -221,8 +281,14 @@
     },
     {
       "path": "scripts/validate_release.py",
-      "bytes": 8238,
-      "sha256": "8a1b62d2798dc2f5a886604a81e123720b49a9851c587715a1b66513a538f503",
+      "bytes": 8286,
+      "sha256": "062977dd74ac19934a883f13fa297ecd1ea71a2733c076ddec6f0a88535dbc6f",
+      "license": "MIT"
+    },
+    {
+      "path": "scripts/verify.sh",
+      "bytes": 550,
+      "sha256": "5ce379a99ede97f4a059cc98cfe8925fbe5be123d619ea3c4b95e0ca5bdf231d",
       "license": "MIT"
     },
     {

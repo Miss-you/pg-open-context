@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Pre-commit guard for pg-open-context:
+# - Blocks committing copyrighted full texts (corpus/), local indexes (data/), local outputs (output/), or secret configs (.mcp.json, .env)
+# - Checks gofmt on staged .go files
+set -euo pipefail
+
+staged=$(git diff --cached --name-only --diff-filter=ACMR)
+if [[ -z "$staged" ]]; then
+    exit 0
+fi
+
+# 1. Public repo red-line check
+while IFS= read -r file; do
+    case "$file" in
+        corpus/*|data/*|output/*|.mcp.json|.mcp.local.json|.env)
+            printf 'ERROR: Refusing to commit forbidden local/copyrighted file: %s\n' "$file" >&2
+            exit 1
+            ;;
+    esac
+done <<< "$staged"
+
+# 2. Go formatting check on staged Go files
+go_files=$(printf '%s\n' "$staged" | grep -E '\.go$' || true)
+if [[ -n "$go_files" ]] && command -v gofmt >/dev/null 2>&1; then
+    unformatted=$(printf '%s\n' "$go_files" | xargs gofmt -l)
+    if [[ -n "$unformatted" ]]; then
+        printf 'ERROR: Unformatted Go files (run gofmt -w):\n%s\n' "$unformatted" >&2
+        exit 1
+    fi
+fi

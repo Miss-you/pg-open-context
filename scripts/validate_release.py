@@ -50,11 +50,11 @@ SECRET_PATTERNS = {
     ),
 }
 
-FORBIDDEN_TRACKED_PREFIXES = ("corpus/", "data/")
+FORBIDDEN_TRACKED_PREFIXES = ("corpus/", "data/", "output/")
 FORBIDDEN_TRACKED_FILES = {".mcp.json", ".mcp.local.json", ".env"}
 
-PUBLIC_SCAN_DIRS = ("catalog", "config", "context", "docs", "index", "scripts", "mcp_server", "tests", "LICENSES")
-PUBLIC_ROOT_FILES = ("README.md", "INDEX.md", "LICENSE", "LICENSE.md", "AGENTS.md", ".gitignore")
+PUBLIC_SCAN_DIRS = (".agents", ".githooks", "catalog", "config", "context", "docs", "index", "scripts", "mcp_server", "tests", "LICENSES")
+PUBLIC_ROOT_FILES = ("README.md", "INDEX.md", "LICENSE", "LICENSE.md", "AGENTS.md", "CLAUDE.md", ".gitignore")
 
 
 def sha256_file(path: Path) -> str:
