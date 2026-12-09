@@ -24,8 +24,8 @@ from build_search_index import build_index
 from chunker import chunk_essay, chunk_hn_comment
 from hn_parser import render_hn_markdown
 from pg_parser import parse_markdown_front_matter, render_essay_markdown
-from search import search_sqlite
-from validate_release import validate_catalog, validate_context_files
+from search import build_fts_queries, extract_cjk_terms, normalize_before_bound, search_sqlite
+from validate_release import validate_catalog, validate_context_files, validate_evals
 
 
 class TestPipeline(unittest.TestCase):
@@ -447,6 +447,168 @@ class TestPipeline(unittest.TestCase):
             self.assertIn("forbidden full-text keys in front matter", joined)
             self.assertIn("missing provenance banner", joined)
             self.assertIn("unknown essay id 'pg-essay-doesnotexist'", joined)
+
+    def test_search_or_fallback_date_bounds_cjk_and_layer_validation(self) -> None:
+        self.assertEqual(normalize_before_bound("2010"), "2010-12-31")
+        self.assertEqual(normalize_before_bound("2024-09"), "2024-09-31")
+        self.assertEqual(normalize_before_bound("2024-09-02"), "2024-09-02")
+
+        and_q, or_q = build_fts_queries("how should startups get initial users without scaling")
+        self.assertIn('"how"', and_q)
+        self.assertNotIn('"how"', or_q)
+        self.assertIn('"startups" OR', or_q)
+
+        self.assertEqual(extract_cjk_terms("创业初期怎么找用户")[:3], ["创业", "业初", "初期"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            (tmp_root / "corpus" / "essays").mkdir(parents=True)
+            (tmp_root / "corpus" / "hn").mkdir(parents=True)
+            (tmp_root / "context").mkdir(parents=True)
+            (tmp_root / "catalog").mkdir(parents=True)
+
+            essay_meta = {
+                "id": "pg-essay-ds",
+                "slug": "ds",
+                "source_family": "pg-essay-ds",
+                "source_type": "essay",
+                "title": "Do Things that Don't Scale",
+                "author": "Paul Graham",
+                "speaker_id": "pg",
+                "stance_weight": "direct",
+                "data_layer": "raw",
+                "source_url": "https://paulgraham.com/ds.html",
+                "published_at": "2013-07",
+                "published_at_precision": "month",
+                "snapshot_at": "2026-12-09",
+                "source_snapshot_sha256": "a" * 64,
+                "content_sha256": "b" * 64,
+                "word_count": 20,
+                "footnote_count": 0,
+                "license": "LicenseRef-Original-Rights-Retained",
+            }
+            (tmp_root / "corpus" / "essays" / "ds.md").write_text(
+                render_essay_markdown(essay_meta, "Startups take off because the founders make them take off.", {}),
+                encoding="utf-8",
+            )
+            (tmp_root / "catalog" / "essays.jsonl").write_text(
+                json.dumps({**essay_meta, "data_layer": "structured", "corpus_relpath": "corpus/essays/ds.md"}) + "\n",
+                encoding="utf-8",
+            )
+
+            hn_meta = {
+                "id": "pg-hn-41425910",
+                "slug": "41425910",
+                "source_family": "pg-hn-story-41425000",
+                "source_type": "hn-comment",
+                "title": "Re: Founder Mode",
+                "author": "Paul Graham",
+                "speaker_id": "pg",
+                "stance_weight": "direct-reply",
+                "data_layer": "raw",
+                "source_url": "https://news.ycombinator.com/item?id=41425910",
+                "published_at": "2024-09-02",
+                "published_at_precision": "day",
+                "snapshot_at": "2026-12-09",
+                "source_snapshot_sha256": "c" * 64,
+                "content_sha256": "d" * 64,
+                "word_count": 15,
+                "footnote_count": 0,
+                "license": "LicenseRef-Original-Rights-Retained",
+                "story_id": "41425000",
+                "story_title": "Founder Mode",
+                "story_url": "https://paulgraham.com/foundermode.html",
+                "parent_id": "41425800",
+            }
+            (tmp_root / "corpus" / "hn" / "41425910.md").write_text(
+                render_hn_markdown(hn_meta, "Founders stay close to engineering without micromanaging."),
+                encoding="utf-8",
+            )
+            (tmp_root / "catalog" / "hn.jsonl").write_text(
+                json.dumps({**hn_meta, "data_layer": "structured", "corpus_relpath": "corpus/hn/41425910.md"}) + "\n",
+                encoding="utf-8",
+            )
+
+            derived_md = (
+                "---\n"
+                'id: "pg-context-reading-map"\n'
+                'title: "Paul Graham 阅读地图 / Reading Map"\n'
+                'author: "Community / AI"\n'
+                'speaker_id: ""\n'
+                'source_family: "pg-context-reading-map"\n'
+                'source_type: "context"\n'
+                'data_layer: "derived"\n'
+                'stance_weight: "secondary-only"\n'
+                'license: "CC-BY-4.0"\n'
+                'published_at: "2026-12-10"\n'
+                'published_at_precision: "day"\n'
+                'snapshot_at: "2026-12-10"\n'
+                'source_url: "https://github.com/Miss-you/pg-open-context/blob/main/context/reading-map.md"\n'
+                'attribution_note: "Secondary reading aid (CC-BY-4.0)."\n'
+                "---\n\n"
+                "<!-- provenance:start -->\n> Secondary note.\n<!-- provenance:end -->\n\n"
+                "## 创业与早期用户\n\n"
+                "创业初期如何手动找到第一批早期用户，详见 `pg-essay-ds`。\n"
+            )
+            (tmp_root / "context" / "reading-map.md").write_text(derived_md, encoding="utf-8")
+
+            db_path = tmp_root / "data" / "index.sqlite"
+            manifest_path = tmp_root / "data" / "local-index-manifest.json"
+            build_index(root=tmp_root, db_path=db_path, manifest_path=manifest_path)
+
+            # 1. Natural-language multi-word query succeeds via OR fallback
+            or_hits = search_sqlite(db_path, "how should startups get initial users without scaling", layer="raw")
+            self.assertGreaterEqual(len(or_hits), 1)
+            self.assertEqual(or_hits[0]["source_id"], "pg-essay-ds")
+
+            # 2. before="2013" includes 2013-07 and excludes 2024-09-02
+            yr_hits = search_sqlite(db_path, "founders", layer="raw", before="2013")
+            self.assertEqual([h["source_id"] for h in yr_hits], ["pg-essay-ds"])
+
+            # before="2024-09" includes 2024-09-02
+            mo_hits = search_sqlite(db_path, "micromanaging", layer="raw", before="2024-09")
+            self.assertEqual([h["source_id"] for h in mo_hits], ["pg-hn-41425910"])
+
+            # 3. CJK bigram fallback retrieves derived reading map
+            cjk_hits = search_sqlite(db_path, "创业初期怎么找用户", layer="derived")
+            self.assertEqual(len(cjk_hits), 1)
+            self.assertEqual(cjk_hits[0]["source_id"], "pg-context-reading-map")
+            self.assertGreaterEqual(cjk_hits[0]["relevance_score"], 2.0)
+
+            # 4. Invalid layer raises ValueError
+            with self.assertRaises(ValueError):
+                search_sqlite(db_path, "startups", layer="typo")
+
+    def test_validate_evals(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            (tmp_root / "evals").mkdir(parents=True)
+            valid_row = {
+                "id": "q1",
+                "question": "What does PG say?",
+                "language": "en",
+                "expected_source_types": ["essay"],
+                "must_use": ["pg-essay-ds"],
+                "must_do": ["cite published_at"],
+                "must_not": ["fabricate quotes"],
+            }
+            (tmp_root / "evals" / "questions.jsonl").write_text(json.dumps(valid_row) + "\n", encoding="utf-8")
+            errors: list[str] = []
+            count = validate_evals(errors, tmp_root)
+            self.assertEqual(errors, [])
+            self.assertEqual(count, 1)
+
+            bad_row = {"id": "q1", "question": "", "language": "en", "expected_source_types": "essay"}
+            (tmp_root / "evals" / "questions.jsonl").write_text(
+                json.dumps(valid_row) + "\n" + json.dumps(bad_row) + "\n",
+                encoding="utf-8",
+            )
+            bad_errors: list[str] = []
+            validate_evals(bad_errors, tmp_root)
+            joined = "\n".join(bad_errors)
+            self.assertIn("duplicate id 'q1'", joined)
+            self.assertIn("empty question", joined)
+            self.assertIn("must be a list of strings", joined)
 
 
 if __name__ == "__main__":
