@@ -15,8 +15,23 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import build_index
+from pg_parser import parse_markdown_front_matter
 
 MANIFEST_PATH = ROOT / "release-manifest.json"
+ESSAY_ID_REF_RE = re.compile(r"`(pg-essay-[a-z0-9_-]+)`")
+HN_ID_REF_RE = re.compile(r"`(pg-hn-[0-9]+)`")
+REQUIRED_CONTEXT_FIELDS = (
+    "id",
+    "title",
+    "source_type",
+    "data_layer",
+    "stance_weight",
+    "license",
+    "published_at",
+    "snapshot_at",
+    "source_url",
+    "attribution_note",
+)
 REQUIRED_CATALOG_FIELDS = (
     "id",
     "slug",
@@ -219,6 +234,72 @@ def validate_catalog(errors: list[str], root: Path = ROOT) -> dict[str, int]:
     return counts
 
 
+def validate_context_files(errors: list[str], root: Path = ROOT) -> int:
+    context_dir = root / "context"
+    context_files = sorted(context_dir.glob("*.md")) if context_dir.is_dir() else []
+    if not context_files:
+        return 0
+
+    essay_ids = {
+        str(row.get("id") or "")
+        for row in build_index.read_jsonl(root / "catalog" / "essays.jsonl")
+        if row.get("id")
+    }
+    hn_ids = {
+        str(row.get("id") or "")
+        for row in build_index.read_jsonl(root / "catalog" / "hn.jsonl")
+        if row.get("id")
+    }
+
+    seen_ids: set[str] = set()
+    for path in context_files:
+        rel = path.relative_to(root).as_posix()
+        text = path.read_text(encoding="utf-8")
+        meta, body = parse_markdown_front_matter(text)
+        if not meta:
+            errors.append(f"{rel}: missing or invalid single-line JSON-scalar YAML front matter")
+            continue
+
+        for key in REQUIRED_CONTEXT_FIELDS:
+            if not str(meta.get(key) or "").strip():
+                errors.append(f"{rel}: missing or empty required front-matter field '{key}'")
+
+        forbidden = FORBIDDEN_CATALOG_KEYS.intersection(meta)
+        if forbidden:
+            errors.append(f"{rel}: forbidden full-text keys in front matter: {sorted(forbidden)}")
+
+        cid = str(meta.get("id") or "").strip()
+        if cid:
+            if cid in seen_ids:
+                errors.append(f"{rel}: duplicate context id '{cid}'")
+            seen_ids.add(cid)
+
+        if meta.get("data_layer") != "derived":
+            errors.append(f"{rel}: data_layer must be 'derived'")
+        if meta.get("stance_weight") != "secondary-only":
+            errors.append(f"{rel}: stance_weight must be 'secondary-only'")
+        if meta.get("license") != "CC-BY-4.0":
+            errors.append(f"{rel}: license must be 'CC-BY-4.0'")
+        if meta.get("source_type") != "context":
+            errors.append(f"{rel}: source_type must be 'context'")
+        if not str(meta.get("source_url") or "").startswith(("https://", "http://")):
+            errors.append(f"{rel}: invalid source_url")
+
+        if "<!-- provenance:start -->" not in body or "<!-- provenance:end -->" not in body:
+            errors.append(f"{rel}: missing provenance banner (<!-- provenance:start --> ... <!-- provenance:end -->)")
+
+        if essay_ids:
+            for ref_id in sorted(set(ESSAY_ID_REF_RE.findall(body))):
+                if ref_id not in essay_ids:
+                    errors.append(f"{rel}: references unknown essay id '{ref_id}'")
+        if hn_ids:
+            for ref_id in sorted(set(HN_ID_REF_RE.findall(body))):
+                if ref_id not in hn_ids:
+                    errors.append(f"{rel}: references unknown HN comment id '{ref_id}'")
+
+    return len(context_files)
+
+
 def build_manifest(files: list[str], counts: dict[str, int], root: Path = ROOT) -> dict:
     license_counts: dict[str, int] = {}
     file_entries = []
@@ -257,6 +338,7 @@ def main() -> None:
 
     validate_git_red_lines(errors, ROOT)
     counts = validate_catalog(errors, ROOT)
+    counts["context_notes"] = validate_context_files(errors, ROOT)
     build_index.validate_pages(errors, ROOT)
 
     files = public_files(ROOT)
