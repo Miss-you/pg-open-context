@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	_ "modernc.org/sqlite"
 )
@@ -22,9 +23,20 @@ const (
 	maxSearchTop           = 20
 	defaultListLimit       = 20
 	maxListLimit           = 100
+	maxFTSTokens           = 32
+	maxCJKTerms            = 12
 )
 
 var ftsTokenRe = regexp.MustCompile(`[A-Za-z0-9_]+`)
+
+var englishStopwords = map[string]struct{}{
+	"a": {}, "an": {}, "and": {}, "are": {}, "as": {}, "at": {},
+	"be": {}, "by": {}, "do": {}, "don": {}, "for": {}, "from": {},
+	"how": {}, "i": {}, "in": {}, "is": {}, "it": {}, "of": {},
+	"on": {}, "or": {}, "s": {}, "should": {}, "t": {}, "that": {},
+	"the": {}, "to": {}, "what": {}, "when": {}, "where": {}, "who": {},
+	"why": {}, "with": {}, "without": {}, "you": {}, "your": {},
+}
 
 type Store struct {
 	db     *sql.DB
@@ -243,7 +255,39 @@ func (s *Store) Status(ctx context.Context) (KnowledgeStatusOutput, error) {
 	}, nil
 }
 
+func normalizeBeforeBound(s string) string {
+	s = strings.TrimSpace(s)
+	switch len(s) {
+	case 4:
+		return s + "-12-31"
+	case 7:
+		return s + "-31"
+	default:
+		return s
+	}
+}
+
+func validateLayer(layer string, allowStructured bool) error {
+	switch layer {
+	case "", "raw", "derived", "all":
+		return nil
+	case "structured":
+		if allowStructured {
+			return nil
+		}
+		return fmt.Errorf("invalid layer %q: expected raw, derived, or all", layer)
+	default:
+		if allowStructured {
+			return fmt.Errorf("invalid layer %q: expected raw, derived, structured, or all", layer)
+		}
+		return fmt.Errorf("invalid layer %q: expected raw, derived, or all", layer)
+	}
+}
+
 func (s *Store) ListSources(ctx context.Context, in ListSourcesInput) (ListSourcesOutput, error) {
+	if err := validateLayer(in.Layer, true); err != nil {
+		return ListSourcesOutput{}, err
+	}
 	limit := in.Limit
 	if limit <= 0 {
 		limit = defaultListLimit
@@ -273,11 +317,11 @@ func (s *Store) ListSources(ctx context.Context, in ListSourcesInput) (ListSourc
 	}
 	if in.After != "" {
 		where = append(where, "published_at != '' AND published_at >= ?")
-		args = append(args, in.After)
+		args = append(args, strings.TrimSpace(in.After))
 	}
 	if in.Before != "" {
 		where = append(where, "published_at != '' AND published_at <= ?")
-		args = append(args, in.Before)
+		args = append(args, normalizeBeforeBound(in.Before))
 	}
 	if q := strings.TrimSpace(in.Query); q != "" {
 		pattern := "%" + strings.ToLower(q) + "%"
@@ -336,8 +380,28 @@ func (s *Store) ListSources(ctx context.Context, in ListSourcesInput) (ListSourc
 	}, nil
 }
 
-func buildFTSQuery(raw string) string {
-	tokens := ftsTokenRe.FindAllString(strings.TrimSpace(raw), -1)
+func extractFTSTokens(raw string) []string {
+	matches := ftsTokenRe.FindAllString(strings.TrimSpace(raw), -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(matches))
+	tokens := make([]string, 0, len(matches))
+	for _, m := range matches {
+		tok := strings.ToLower(m)
+		if _, ok := seen[tok]; ok {
+			continue
+		}
+		seen[tok] = struct{}{}
+		tokens = append(tokens, tok)
+		if len(tokens) >= maxFTSTokens {
+			break
+		}
+	}
+	return tokens
+}
+
+func quoteFTSTokens(tokens []string, sep string) string {
 	if len(tokens) == 0 {
 		return ""
 	}
@@ -345,33 +409,120 @@ func buildFTSQuery(raw string) string {
 	for i, t := range tokens {
 		quoted[i] = `"` + t + `"`
 	}
-	return strings.Join(quoted, " ")
+	return strings.Join(quoted, sep)
 }
 
-func (s *Store) Search(ctx context.Context, in SearchInput) (SearchOutput, error) {
-	layer := in.Layer
-	if layer == "" {
-		layer = "raw"
+func buildFTSQueries(raw string) (andQuery string, orQuery string) {
+	tokens := extractFTSTokens(raw)
+	if len(tokens) == 0 {
+		return "", ""
 	}
-	top := in.Top
-	if top <= 0 {
-		top = defaultSearchTop
+	andQuery = quoteFTSTokens(tokens, " ")
+
+	filtered := make([]string, 0, len(tokens))
+	for _, tok := range tokens {
+		if len(tok) <= 1 {
+			continue
+		}
+		if _, stop := englishStopwords[tok]; stop {
+			continue
+		}
+		filtered = append(filtered, tok)
 	}
-	if top > maxSearchTop {
-		top = maxSearchTop
+	if len(filtered) == 0 {
+		filtered = tokens
+	}
+	orQuery = quoteFTSTokens(filtered, " OR ")
+	return andQuery, orQuery
+}
+
+func isCJKRune(r rune) bool {
+	return r >= 0x3400 && r <= 0x9FFF
+}
+
+func extractCJKTerms(raw string) []string {
+	var runs [][]rune
+	var cur []rune
+	for _, r := range raw {
+		if isCJKRune(r) {
+			cur = append(cur, r)
+		} else if len(cur) > 0 {
+			runs = append(runs, cur)
+			cur = nil
+		}
+	}
+	if len(cur) > 0 {
+		runs = append(runs, cur)
 	}
 
-	ftsQ := buildFTSQuery(in.Query)
-	if ftsQ == "" {
-		return SearchOutput{
-			Query: in.Query,
-			Layer: layer,
-			Count: 0,
-			Note:  "No searchable ASCII/alphanumeric terms found in query. Try English keywords for raw PG essays.",
-			Hits:  []SearchHit{},
-		}, nil
+	seen := make(map[string]struct{})
+	terms := make([]string, 0, maxCJKTerms)
+	add := func(term string) bool {
+		if _, ok := seen[term]; ok {
+			return false
+		}
+		seen[term] = struct{}{}
+		terms = append(terms, term)
+		return len(terms) >= maxCJKTerms
 	}
+	for _, run := range runs {
+		if len(run) == 1 {
+			if add(string(run)) {
+				return terms
+			}
+			continue
+		}
+		for i := 0; i+1 < len(run); i++ {
+			if add(string(run[i : i+2])) {
+				return terms
+			}
+		}
+	}
+	return terms
+}
 
+func buildCJKExcerpt(text string, terms []string, maxRunes int) string {
+	clean := strings.Join(strings.Fields(text), " ")
+	runes := []rune(clean)
+	if len(runes) <= maxRunes {
+		return clean
+	}
+	matchByteIdx := -1
+	for _, term := range terms {
+		if idx := strings.Index(clean, term); idx >= 0 {
+			if matchByteIdx < 0 || idx < matchByteIdx {
+				matchByteIdx = idx
+			}
+		}
+	}
+	startRune := 0
+	if matchByteIdx > 0 {
+		matchRune := utf8.RuneCountInString(clean[:matchByteIdx])
+		startRune = matchRune - maxRunes/4
+		if startRune < 0 {
+			startRune = 0
+		}
+	}
+	endRune := startRune + maxRunes
+	if endRune > len(runes) {
+		endRune = len(runes)
+		startRune = endRune - maxRunes
+		if startRune < 0 {
+			startRune = 0
+		}
+	}
+	prefix := ""
+	if startRune > 0 {
+		prefix = "..."
+	}
+	suffix := ""
+	if endRune < len(runes) {
+		suffix = "..."
+	}
+	return prefix + string(runes[startRune:endRune]) + suffix
+}
+
+func (s *Store) runFTSSearch(ctx context.Context, ftsQ, layer string, in SearchInput, top, fetchLimit int) ([]SearchHit, error) {
 	where := []string{"chunks_fts MATCH ?"}
 	args := []any{ftsQ}
 	if layer != "all" {
@@ -384,16 +535,11 @@ func (s *Store) Search(ctx context.Context, in SearchInput) (SearchOutput, error
 	}
 	if in.After != "" {
 		where = append(where, "c.published_at != '' AND c.published_at >= ?")
-		args = append(args, in.After)
+		args = append(args, strings.TrimSpace(in.After))
 	}
 	if in.Before != "" {
 		where = append(where, "c.published_at != '' AND c.published_at <= ?")
-		args = append(args, in.Before)
-	}
-
-	fetchLimit := top * 4
-	if fetchLimit < 24 {
-		fetchLimit = 24
+		args = append(args, normalizeBeforeBound(in.Before))
 	}
 	args = append(args, fetchLimit)
 
@@ -414,7 +560,7 @@ func (s *Store) Search(ctx context.Context, in SearchInput) (SearchOutput, error
 
 	rows, err := s.db.QueryContext(ctx, sqlQuery, args...)
 	if err != nil {
-		return SearchOutput{}, fmt.Errorf("fts search: %w", err)
+		return nil, fmt.Errorf("fts search: %w", err)
 	}
 	defer rows.Close()
 
@@ -431,7 +577,7 @@ func (s *Store) Search(ctx context.Context, in SearchInput) (SearchOutput, error
 			&h.License, &h.ParaStart, &h.ParaEnd, &h.WordCount, &fnJSON,
 			&h.Excerpt, &bm25Score,
 		); err != nil {
-			return SearchOutput{}, err
+			return nil, err
 		}
 		fam := h.SourceFamily
 		if fam == "" {
@@ -453,14 +599,172 @@ func (s *Store) Search(ctx context.Context, in SearchInput) (SearchOutput, error
 		}
 	}
 	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return hits, nil
+}
+
+func (s *Store) runCJKSearch(ctx context.Context, terms []string, layer string, in SearchInput, top, fetchLimit int) ([]SearchHit, error) {
+	scoreExprs := make([]string, len(terms))
+	matchExprs := make([]string, len(terms))
+	var scoreArgs []any
+	var matchArgs []any
+	for i, term := range terms {
+		pat := "%" + term + "%"
+		scoreExprs[i] = "(CASE WHEN c.title LIKE ? OR c.section LIKE ? OR c.text LIKE ? THEN 1 ELSE 0 END)"
+		matchExprs[i] = "(c.title LIKE ? OR c.section LIKE ? OR c.text LIKE ?)"
+		scoreArgs = append(scoreArgs, pat, pat, pat)
+		matchArgs = append(matchArgs, pat, pat, pat)
+	}
+
+	where := []string{"(" + strings.Join(matchExprs, " OR ") + ")"}
+	args := append(scoreArgs, matchArgs...)
+	if layer != "all" {
+		where = append(where, "c.data_layer = ?")
+		args = append(args, layer)
+	}
+	if in.SourceType != "" && in.SourceType != "all" {
+		where = append(where, "c.source_type = ?")
+		args = append(args, in.SourceType)
+	}
+	if in.After != "" {
+		where = append(where, "c.published_at != '' AND c.published_at >= ?")
+		args = append(args, strings.TrimSpace(in.After))
+	}
+	if in.Before != "" {
+		where = append(where, "c.published_at != '' AND c.published_at <= ?")
+		args = append(args, normalizeBeforeBound(in.Before))
+	}
+	args = append(args, fetchLimit)
+
+	sqlQuery := fmt.Sprintf(`
+		SELECT
+			c.chunk_id, c.source_id, c.title, c.section, c.data_layer, c.source_type,
+			c.author, c.speaker_id, c.stance_weight, c.source_family, c.source_url,
+			c.published_at, c.published_at_precision, c.snapshot_at, c.source_snapshot_sha256,
+			c.license, c.para_start, c.para_end, c.word_count, c.footnote_ids,
+			c.text,
+			(%s) AS match_score
+		FROM chunks c
+		WHERE %s
+		ORDER BY match_score DESC, c.published_at DESC, c.chunk_id ASC
+		LIMIT ?
+	`, strings.Join(scoreExprs, " + "), strings.Join(where, " AND "))
+
+	rows, err := s.db.QueryContext(ctx, sqlQuery, args...)
+	if err != nil {
+		return nil, fmt.Errorf("cjk search: %w", err)
+	}
+	defer rows.Close()
+
+	hits := make([]SearchHit, 0, top)
+	perFamily := make(map[string]int)
+	for rows.Next() {
+		var h SearchHit
+		var fnJSON string
+		var text string
+		var matchScore int
+		if err := rows.Scan(
+			&h.ChunkID, &h.SourceID, &h.Title, &h.Section, &h.DataLayer, &h.SourceType,
+			&h.Author, &h.SpeakerID, &h.StanceWeight, &h.SourceFamily, &h.SourceURL,
+			&h.PublishedAt, &h.PublishedAtPrecision, &h.SnapshotAt, &h.SourceSnapshotSHA256,
+			&h.License, &h.ParaStart, &h.ParaEnd, &h.WordCount, &fnJSON,
+			&text, &matchScore,
+		); err != nil {
+			return nil, err
+		}
+		fam := h.SourceFamily
+		if fam == "" {
+			fam = h.SourceID
+		}
+		if perFamily[fam] >= 2 {
+			continue
+		}
+		perFamily[fam]++
+
+		_ = json.Unmarshal([]byte(fnJSON), &h.FootnoteIDs)
+		if h.FootnoteIDs == nil {
+			h.FootnoteIDs = []string{}
+		}
+		h.RelevanceScore = float64(matchScore)
+		h.Excerpt = buildCJKExcerpt(text, terms, 220)
+		hits = append(hits, h)
+		if len(hits) >= top {
+			break
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return hits, nil
+}
+
+func (s *Store) Search(ctx context.Context, in SearchInput) (SearchOutput, error) {
+	if err := validateLayer(in.Layer, false); err != nil {
 		return SearchOutput{}, err
+	}
+	layer := in.Layer
+	if layer == "" {
+		layer = "raw"
+	}
+	top := in.Top
+	if top <= 0 {
+		top = defaultSearchTop
+	}
+	if top > maxSearchTop {
+		top = maxSearchTop
+	}
+	fetchLimit := top * 8
+	if fetchLimit < 64 {
+		fetchLimit = 64
+	}
+
+	andQ, orQ := buildFTSQueries(in.Query)
+	if andQ == "" {
+		cjkTerms := extractCJKTerms(in.Query)
+		if len(cjkTerms) > 0 {
+			hits, err := s.runCJKSearch(ctx, cjkTerms, layer, in, top, fetchLimit)
+			if err != nil {
+				return SearchOutput{}, err
+			}
+			note := "CJK bigram fallback match (relevance_score = matched bigrams). For raw English essays, verify with English keywords in layer='raw'."
+			return SearchOutput{
+				Query: in.Query,
+				Layer: layer,
+				Count: len(hits),
+				Note:  note,
+				Hits:  hits,
+			}, nil
+		}
+		return SearchOutput{
+			Query: in.Query,
+			Layer: layer,
+			Count: 0,
+			Note:  "No searchable ASCII/alphanumeric or CJK terms found in query. Try English keywords for raw PG essays or Chinese terms for layer='derived'.",
+			Hits:  []SearchHit{},
+		}, nil
+	}
+
+	hits, err := s.runFTSSearch(ctx, andQ, layer, in, top, fetchLimit)
+	if err != nil {
+		return SearchOutput{}, err
+	}
+	note := "Relevance score reflects lexical BM25 match only, not factual authority or current stance. Verify published_at and source_url."
+	if len(hits) == 0 && orQ != "" && orQ != andQ {
+		hits, err = s.runFTSSearch(ctx, orQ, layer, in, top, fetchLimit)
+		if err != nil {
+			return SearchOutput{}, err
+		}
+		if len(hits) > 0 {
+			note = "Fallback OR lexical BM25 match (strict AND returned 0 hits). Relevance score reflects lexical match only; verify published_at and source_url."
+		}
 	}
 
 	return SearchOutput{
 		Query: in.Query,
 		Layer: layer,
 		Count: len(hits),
-		Note:  "Relevance score reflects lexical BM25 match only, not factual authority or current stance. Verify published_at and source_url.",
+		Note:  note,
 		Hits:  hits,
 	}, nil
 }

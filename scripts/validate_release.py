@@ -69,8 +69,10 @@ SECRET_PATTERNS = {
 FORBIDDEN_TRACKED_PREFIXES = ("corpus/", "data/", "output/")
 FORBIDDEN_TRACKED_FILES = {".mcp.json", ".mcp.local.json", ".env"}
 
-PUBLIC_SCAN_DIRS = (".agents", ".githooks", "catalog", "config", "context", "docs", "index", "scripts", "mcp_server", "tests", "LICENSES")
+PUBLIC_SCAN_DIRS = (".agents", ".githooks", "catalog", "config", "context", "docs", "evals", "index", "scripts", "mcp_server", "tests", "LICENSES")
 PUBLIC_ROOT_FILES = ("README.md", "INDEX.md", "LICENSE", "LICENSE.md", "AGENTS.md", "CLAUDE.md", ".gitignore")
+REQUIRED_EVAL_FIELDS = ("id", "question", "language", "expected_source_types", "must_use", "must_do", "must_not")
+EVAL_LIST_FIELDS = ("expected_source_types", "must_use", "must_do", "must_not")
 
 
 def sha256_file(path: Path) -> str:
@@ -300,6 +302,57 @@ def validate_context_files(errors: list[str], root: Path = ROOT) -> int:
     return len(context_files)
 
 
+def validate_evals(errors: list[str], root: Path = ROOT) -> int:
+    eval_path = root / "evals" / "questions.jsonl"
+    if not eval_path.is_file():
+        errors.append("evals/questions.jsonl is missing")
+        return 0
+
+    seen_ids: set[str] = set()
+    count = 0
+    for lineno, line in enumerate(eval_path.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError as exc:
+            errors.append(f"evals/questions.jsonl:{lineno}: invalid JSON ({exc})")
+            continue
+        if not isinstance(row, dict):
+            errors.append(f"evals/questions.jsonl:{lineno}: expected JSON object")
+            continue
+        count += 1
+
+        for key in REQUIRED_EVAL_FIELDS:
+            if key not in row:
+                errors.append(f"evals/questions.jsonl:{lineno}: missing required field '{key}'")
+        forbidden = FORBIDDEN_CATALOG_KEYS.intersection(row)
+        if forbidden:
+            errors.append(f"evals/questions.jsonl:{lineno}: forbidden full-text keys present: {sorted(forbidden)}")
+
+        qid = str(row.get("id") or "").strip()
+        if not qid:
+            errors.append(f"evals/questions.jsonl:{lineno}: empty id")
+        elif qid in seen_ids:
+            errors.append(f"evals/questions.jsonl:{lineno}: duplicate id '{qid}'")
+        else:
+            seen_ids.add(qid)
+
+        if not str(row.get("question") or "").strip():
+            errors.append(f"evals/questions.jsonl:{lineno}: empty question")
+        if not str(row.get("language") or "").strip():
+            errors.append(f"evals/questions.jsonl:{lineno}: empty language")
+
+        for field in EVAL_LIST_FIELDS:
+            val = row.get(field)
+            if val is not None and (not isinstance(val, list) or not all(isinstance(x, str) for x in val)):
+                errors.append(f"evals/questions.jsonl:{lineno}: field '{field}' must be a list of strings")
+
+    if count == 0:
+        errors.append("evals/questions.jsonl has no evaluation questions")
+    return count
+
+
 def build_manifest(files: list[str], counts: dict[str, int], root: Path = ROOT) -> dict:
     license_counts: dict[str, int] = {}
     file_entries = []
@@ -339,6 +392,7 @@ def main() -> None:
     validate_git_red_lines(errors, ROOT)
     counts = validate_catalog(errors, ROOT)
     counts["context_notes"] = validate_context_files(errors, ROOT)
+    counts["eval_questions"] = validate_evals(errors, ROOT)
     build_index.validate_pages(errors, ROOT)
 
     files = public_files(ROOT)

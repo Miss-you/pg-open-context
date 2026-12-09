@@ -1,10 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -49,9 +54,9 @@ func createTestDB(t *testing.T) string {
 	INSERT INTO meta VALUES
 		('schema_version', '1'), ('built_at', '2026-12-07T00:00:00Z'),
 		('corpus_sha256', 'aaaa'), ('catalog_sha256', 'bbbb'),
-		('source_count', '2'), ('raw_source_count', '2'),
-		('derived_source_count', '0'), ('structured_source_count', '0'),
-		('chunk_count', '3'), ('tokenizer', 'porter unicode61');
+		('source_count', '3'), ('raw_source_count', '2'),
+		('derived_source_count', '1'), ('structured_source_count', '0'),
+		('chunk_count', '4'), ('tokenizer', 'porter unicode61');
 	INSERT INTO sources VALUES (
 		'pg-essay-ds', 'ds', 'pg-essay-ds', 'essay', 'Do Things that Don''t Scale',
 		'Paul Graham', 'pg', 'direct', 'raw', 'https://paulgraham.com/ds.html',
@@ -62,6 +67,11 @@ func createTestDB(t *testing.T) string {
 		'Paul Graham', 'pg', 'direct-reply', 'raw', 'https://news.ycombinator.com/item?id=41425910',
 		'2024-09-02', 'day', '2026-12-09', '3333', '4444', 42, 0,
 		'LicenseRef-Original-Rights-Retained', 'corpus/hn/41425910.md'
+	), (
+		'pg-context-reading-map', 'reading-map', 'pg-context-reading-map', 'context', 'Paul Graham 阅读地图 / Reading Map',
+		'Community / AI', '', 'secondary-only', 'derived', 'https://github.com/Miss-you/pg-open-context/blob/main/context/reading-map.md',
+		'2026-12-10', 'day', '2026-12-10', '5555', '6666', 60, 0,
+		'CC-BY-4.0', 'context/reading-map.md'
 	);
 	INSERT INTO chunks (
 		chunk_id, source_id, data_layer, source_type, title, section,
@@ -86,6 +96,12 @@ func createTestDB(t *testing.T) string {
 		'2024-09-02', 'day', '2026-12-09', '3333', 'LicenseRef-Original-Rights-Retained',
 		1, 1, 1, 18, '[]',
 		'Skip-level meetings let founders stay close to engineering without micromanaging.'
+	), (
+		'pg-context-reading-map#sec01', 'pg-context-reading-map', 'derived', 'context', 'Paul Graham 阅读地图 / Reading Map', 'Startups & Early Users / 创业与早期用户',
+		'Community / AI', '', 'secondary-only', 'pg-context-reading-map', 'https://github.com/Miss-you/pg-open-context/blob/main/context/reading-map.md',
+		'2026-12-10', 'day', '2026-12-10', '5555', 'CC-BY-4.0',
+		1, 1, 2, 20, '[]',
+		'创业初期如何手动获取第一批早期用户：参见 pg-essay-ds (2013-07)，强调先做不可规模化的事。'
 	);
 	INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild');
 	`
@@ -235,5 +251,158 @@ func TestMCPServerEndToEnd(t *testing.T) {
 	}
 	if hnPOut.SourceType != "hn-comment" || hnPOut.StanceWeight != "direct-reply" || hnPOut.Section != "Founder Mode" {
 		t.Fatalf("unexpected hn get_passage output: %+v", hnPOut)
+	}
+}
+
+func TestSearchFallbacksDateBoundsAndValidation(t *testing.T) {
+	dbPath := createTestDB(t)
+	store, err := OpenStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+
+	// 1. Multi-word natural-language query falls back from strict AND to OR over non-stopwords
+	orOut, err := store.Search(ctx, SearchInput{
+		Query: "how should startups get initial users without scaling",
+		Layer: "raw",
+	})
+	if err != nil {
+		t.Fatalf("Search OR fallback: %v", err)
+	}
+	if orOut.Count == 0 || orOut.Hits[0].SourceID != "pg-essay-ds" {
+		t.Fatalf("expected pg-essay-ds via OR fallback, got: %+v", orOut)
+	}
+	if !strings.Contains(orOut.Note, "Fallback OR") {
+		t.Fatalf("expected fallback OR note, got: %q", orOut.Note)
+	}
+
+	// 2. Date upper-bound normalization: before="2013" includes 2013-07, excludes 2024-09-02
+	lsYear, err := store.ListSources(ctx, ListSourcesInput{Layer: "raw", Before: "2013"})
+	if err != nil {
+		t.Fatalf("ListSources before=2013: %v", err)
+	}
+	if lsYear.Total != 1 || lsYear.Sources[0].ID != "pg-essay-ds" {
+		t.Fatalf("expected only pg-essay-ds for before=2013, got: %+v", lsYear)
+	}
+
+	sYear, err := store.Search(ctx, SearchInput{Query: "founders", Layer: "raw", Before: "2013"})
+	if err != nil {
+		t.Fatalf("Search before=2013: %v", err)
+	}
+	if sYear.Count != 1 || sYear.Hits[0].SourceID != "pg-essay-ds" {
+		t.Fatalf("expected only pg-essay-ds in search before=2013, got: %+v", sYear)
+	}
+
+	// before="2024-09" includes 2024-09-02
+	lsMonth, err := store.ListSources(ctx, ListSourcesInput{Layer: "raw", SourceType: "hn-comment", Before: "2024-09"})
+	if err != nil {
+		t.Fatalf("ListSources before=2024-09: %v", err)
+	}
+	if lsMonth.Total != 1 || lsMonth.Sources[0].ID != "pg-hn-41425910" {
+		t.Fatalf("expected pg-hn-41425910 for before=2024-09, got: %+v", lsMonth)
+	}
+
+	sMonth, err := store.Search(ctx, SearchInput{Query: "micromanaging", Layer: "raw", Before: "2024-09"})
+	if err != nil {
+		t.Fatalf("Search before=2024-09: %v", err)
+	}
+	if sMonth.Count != 1 || sMonth.Hits[0].SourceID != "pg-hn-41425910" {
+		t.Fatalf("expected pg-hn-41425910 in search before=2024-09, got: %+v", sMonth)
+	}
+
+	// 3. CJK bigram fallback retrieves bilingual context/ docs on layer="derived"
+	cjkOut, err := store.Search(ctx, SearchInput{Query: "创业初期怎么找用户", Layer: "derived"})
+	if err != nil {
+		t.Fatalf("Search CJK derived: %v", err)
+	}
+	if cjkOut.Count != 1 || cjkOut.Hits[0].SourceID != "pg-context-reading-map" {
+		t.Fatalf("expected pg-context-reading-map for CJK query, got: %+v", cjkOut)
+	}
+	if cjkOut.Hits[0].RelevanceScore < 2 || cjkOut.Hits[0].Excerpt == "" {
+		t.Fatalf("expected positive bigram score and excerpt, got: %+v", cjkOut.Hits[0])
+	}
+
+	// 4. Invalid layer values return explicit errors
+	if _, err := store.Search(ctx, SearchInput{Query: "startups", Layer: "typo"}); err == nil {
+		t.Fatalf("expected error for invalid search layer 'typo'")
+	}
+	if _, err := store.Search(ctx, SearchInput{Query: "startups", Layer: "structured"}); err == nil {
+		t.Fatalf("expected error for search layer 'structured'")
+	}
+	if _, err := store.ListSources(ctx, ListSourcesInput{Layer: "typo"}); err == nil {
+		t.Fatalf("expected error for invalid list_sources layer 'typo'")
+	}
+}
+
+func TestStreamableHTTPAndHealthz(t *testing.T) {
+	dbPath := createTestDB(t)
+	store, err := OpenStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer store.Close()
+
+	srv := NewMCPServer(store)
+	httpSrv := newHTTPServer("127.0.0.1:0", srv)
+	if httpSrv.ReadHeaderTimeout <= 0 {
+		t.Fatalf("expected positive ReadHeaderTimeout")
+	}
+
+	ts := httptest.NewServer(httpSrv.Handler)
+	defer ts.Close()
+
+	// 1. GET /healthz returns 200 OK JSON
+	resp, err := http.Get(ts.URL + "/healthz")
+	if err != nil {
+		t.Fatalf("GET /healthz: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || strings.TrimSpace(string(body)) != `{"status":"ok"}` {
+		t.Fatalf("unexpected /healthz response: status=%d body=%q", resp.StatusCode, string(body))
+	}
+
+	// 2. Stateless JSON-RPC POST /mcp works without prior session header
+	initReq := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"http-test","version":"0.1.0"}}}`
+	req, err := http.NewRequest(http.MethodPost, ts.URL+"/mcp", bytes.NewBufferString(initReq))
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	mcpResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /mcp initialize: %v", err)
+	}
+	mcpBody, _ := io.ReadAll(mcpResp.Body)
+	mcpResp.Body.Close()
+	if mcpResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /mcp initialize status=%d body=%s", mcpResp.StatusCode, string(mcpBody))
+	}
+	if !strings.Contains(mcpResp.Header.Get("Content-Type"), "application/json") {
+		t.Fatalf("expected JSONResponse content-type, got %q", mcpResp.Header.Get("Content-Type"))
+	}
+	if !strings.Contains(string(mcpBody), "pg-open-context") {
+		t.Fatalf("expected server name in initialize response, got: %s", string(mcpBody))
+	}
+
+	// 3. Stateless tools/call works directly without Mcp-Session-Id
+	callReq := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"knowledge_status","arguments":{}}}`
+	req2, err := http.NewRequest(http.MethodPost, ts.URL+"/mcp", bytes.NewBufferString(callReq))
+	if err != nil {
+		t.Fatalf("new tools/call request: %v", err)
+	}
+	req2.Header.Set("Content-Type", "application/json")
+	req2.Header.Set("Accept", "application/json, text/event-stream")
+	callResp, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatalf("POST /mcp tools/call: %v", err)
+	}
+	callBody, _ := io.ReadAll(callResp.Body)
+	callResp.Body.Close()
+	if callResp.StatusCode != http.StatusOK || !strings.Contains(string(callBody), `"chunk_count":4`) {
+		t.Fatalf("unexpected stateless tools/call response: status=%d body=%s", callResp.StatusCode, string(callBody))
 	}
 }
