@@ -14,7 +14,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from chunker import chunk_derived_markdown, chunk_essay
+from chunker import chunk_derived_markdown, chunk_essay, chunk_hn_comment
 from pg_parser import parse_markdown_front_matter
 
 SCHEMA_VERSION = 1
@@ -194,6 +194,83 @@ def build_index(
             )
             total_chunks += 1
 
+    # 1b. Index raw HN comments from corpus/hn/**/*.md
+    hn_dir = root / "corpus" / "hn"
+    hn_files = sorted(hn_dir.rglob("*.md")) if hn_dir.is_dir() else []
+    for path in hn_files:
+        raw_text = path.read_text(encoding="utf-8")
+        relpath = path.relative_to(root).as_posix()
+        corpus_hasher.update(relpath.encode("utf-8"))
+        corpus_hasher.update(hashlib.sha256(raw_text.encode("utf-8")).digest())
+        meta, body = parse_markdown_front_matter(raw_text)
+        source_id = meta["id"]
+        story_title = str(meta.get("story_title") or "")
+
+        conn.execute(
+            """
+            INSERT INTO sources VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                source_id,
+                meta.get("slug", path.stem),
+                meta.get("source_family", source_id),
+                meta.get("source_type", "hn-comment"),
+                meta["title"],
+                meta.get("author", "Paul Graham"),
+                meta.get("speaker_id", "pg"),
+                meta.get("stance_weight", "direct-reply"),
+                "raw",
+                meta.get("source_url", ""),
+                meta.get("published_at", ""),
+                meta.get("published_at_precision", "day"),
+                meta.get("snapshot_at", ""),
+                meta.get("source_snapshot_sha256", ""),
+                meta.get("content_sha256", ""),
+                int(meta.get("word_count", 0)),
+                int(meta.get("footnote_count", 0)),
+                meta.get("license", "LicenseRef-Original-Rights-Retained"),
+                relpath,
+            ),
+        )
+        raw_sources += 1
+
+        for chunk in chunk_hn_comment(source_id, body, section=story_title):
+            conn.execute(
+                """
+                INSERT INTO chunks (
+                    chunk_id, source_id, data_layer, source_type, title, section,
+                    author, speaker_id, stance_weight, source_family, source_url,
+                    published_at, published_at_precision, snapshot_at, source_snapshot_sha256,
+                    license, chunk_index, para_start, para_end, word_count, footnote_ids, text
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    chunk.chunk_id,
+                    source_id,
+                    "raw",
+                    meta.get("source_type", "hn-comment"),
+                    meta["title"],
+                    chunk.section,
+                    meta.get("author", "Paul Graham"),
+                    meta.get("speaker_id", "pg"),
+                    meta.get("stance_weight", "direct-reply"),
+                    meta.get("source_family", source_id),
+                    meta.get("source_url", ""),
+                    meta.get("published_at", ""),
+                    meta.get("published_at_precision", "day"),
+                    meta.get("snapshot_at", ""),
+                    meta.get("source_snapshot_sha256", ""),
+                    meta.get("license", "LicenseRef-Original-Rights-Retained"),
+                    chunk.chunk_index,
+                    chunk.para_start,
+                    chunk.para_end,
+                    chunk.word_count,
+                    json.dumps(chunk.footnote_ids),
+                    chunk.text,
+                ),
+            )
+            total_chunks += 1
+
     # 2. Index derived notes from context/*.md (if any)
     context_dir = root / "context"
     context_files = sorted(context_dir.glob("*.md")) if context_dir.is_dir() else []
@@ -271,16 +348,31 @@ def build_index(
             total_chunks += 1
 
     # 3. Index structured catalog entries if no raw source exists for them (discovery fallback)
-    catalog_path = root / "catalog" / "essays.jsonl"
-    catalog_sha256 = sha256_file(catalog_path) if catalog_path.is_file() else ""
-    if catalog_path.is_file():
-        existing_ids = {row[0] for row in conn.execute("SELECT id FROM sources").fetchall()}
+    catalog_specs = [
+        (root / "catalog" / "essays.jsonl", "essay"),
+        (root / "catalog" / "hn.jsonl", "hn-comment"),
+    ]
+    existing_catalogs = [(p, st) for p, st in catalog_specs if p.is_file()]
+    if len(existing_catalogs) == 1:
+        catalog_sha256 = sha256_file(existing_catalogs[0][0])
+    elif existing_catalogs:
+        cat_hasher = hashlib.sha256()
+        for cat_path, _ in existing_catalogs:
+            cat_hasher.update(cat_path.name.encode("utf-8"))
+            cat_hasher.update(cat_path.read_bytes())
+        catalog_sha256 = cat_hasher.hexdigest()
+    else:
+        catalog_sha256 = ""
+
+    existing_ids = {row[0] for row in conn.execute("SELECT id FROM sources").fetchall()}
+    for catalog_path, default_source_type in existing_catalogs:
         for line in catalog_path.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
             row = json.loads(line)
             if row["id"] in existing_ids:
                 continue
+            existing_ids.add(row["id"])
             conn.execute(
                 """
                 INSERT INTO sources VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
@@ -289,7 +381,7 @@ def build_index(
                     row["id"],
                     row["slug"],
                     row.get("source_family", row["id"]),
-                    row.get("source_type", "essay"),
+                    row.get("source_type", default_source_type),
                     row["title"],
                     row.get("author", "Paul Graham"),
                     "",

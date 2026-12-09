@@ -49,14 +49,19 @@ func createTestDB(t *testing.T) string {
 	INSERT INTO meta VALUES
 		('schema_version', '1'), ('built_at', '2026-12-07T00:00:00Z'),
 		('corpus_sha256', 'aaaa'), ('catalog_sha256', 'bbbb'),
-		('source_count', '1'), ('raw_source_count', '1'),
+		('source_count', '2'), ('raw_source_count', '2'),
 		('derived_source_count', '0'), ('structured_source_count', '0'),
-		('chunk_count', '2'), ('tokenizer', 'porter unicode61');
+		('chunk_count', '3'), ('tokenizer', 'porter unicode61');
 	INSERT INTO sources VALUES (
 		'pg-essay-ds', 'ds', 'pg-essay-ds', 'essay', 'Do Things that Don''t Scale',
 		'Paul Graham', 'pg', 'direct', 'raw', 'https://paulgraham.com/ds.html',
 		'2013-07', 'month', '2026-12-07', '1111', '2222', 100, 1,
 		'LicenseRef-Original-Rights-Retained', 'corpus/essays/ds.md'
+	), (
+		'pg-hn-39912345', '39912345', 'pg-hn-39912345', 'hn-comment', 'Re: Founder Mode Discussion',
+		'Paul Graham', 'pg', 'direct-reply', 'raw', 'https://news.ycombinator.com/item?id=39912345',
+		'2024-04-02', 'day', '2026-12-09', '3333', '4444', 32, 0,
+		'LicenseRef-Original-Rights-Retained', 'corpus/hn/2024/39912345.md'
 	);
 	INSERT INTO chunks (
 		chunk_id, source_id, data_layer, source_type, title, section,
@@ -75,6 +80,12 @@ func createTestDB(t *testing.T) string {
 		'2013-07', 'month', '2026-12-07', '1111', 'LicenseRef-Original-Rights-Retained',
 		2, 0, 0, 8, '["1"]',
 		'[1] Emerson never mentioned mousetraps.'
+	), (
+		'pg-hn-39912345#p001-p001', 'pg-hn-39912345', 'raw', 'hn-comment', 'Re: Founder Mode Discussion', 'Founder Mode Discussion',
+		'Paul Graham', 'pg', 'direct-reply', 'pg-hn-39912345', 'https://news.ycombinator.com/item?id=39912345',
+		'2024-04-02', 'day', '2026-12-09', '3333', 'LicenseRef-Original-Rights-Retained',
+		1, 1, 1, 26, '[]',
+		'Skip-level meetings are one concrete example of how founders stay close to the actual product work.'
 	);
 	INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild');
 	`
@@ -159,5 +170,70 @@ func TestMCPServerEndToEnd(t *testing.T) {
 	}
 	if !pOut.Truncated || pOut.NextChunkID != "pg-essay-ds#notes-01" {
 		t.Fatalf("unexpected passage output: %+v", pOut)
+	}
+
+	// 5. Verify hn-comment filtering & direct-reply attribution across list_sources, search, get_source, get_passage
+	listRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "list_sources",
+		Arguments: map[string]any{"source_type": "hn-comment"},
+	})
+	if err != nil {
+		t.Fatalf("list_sources(hn-comment): %v", err)
+	}
+	listJSON, _ := json.Marshal(listRes.StructuredContent)
+	var lOut ListSourcesOutput
+	if err := json.Unmarshal(listJSON, &lOut); err != nil {
+		t.Fatalf("unmarshal list_sources output: %v", err)
+	}
+	if lOut.Total != 1 || len(lOut.Sources) != 1 || lOut.Sources[0].ID != "pg-hn-39912345" || lOut.Sources[0].StanceWeight != "direct-reply" {
+		t.Fatalf("unexpected hn list_sources output: %+v", lOut)
+	}
+
+	hnSearchRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "search",
+		Arguments: map[string]any{"query": "Founder Mode Discussion", "layer": "raw", "source_type": "hn-comment"},
+	})
+	if err != nil {
+		t.Fatalf("search(hn-comment): %v", err)
+	}
+	hnSearchJSON, _ := json.Marshal(hnSearchRes.StructuredContent)
+	var hnSearchOut SearchOutput
+	if err := json.Unmarshal(hnSearchJSON, &hnSearchOut); err != nil {
+		t.Fatalf("unmarshal hn search output: %v", err)
+	}
+	if hnSearchOut.Count != 1 || hnSearchOut.Hits[0].SourceID != "pg-hn-39912345" || hnSearchOut.Hits[0].StanceWeight != "direct-reply" || hnSearchOut.Hits[0].Section != "Founder Mode Discussion" {
+		t.Fatalf("unexpected hn search output: %+v", hnSearchOut)
+	}
+
+	getSrcRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_source",
+		Arguments: map[string]any{"id": "pg-hn-39912345"},
+	})
+	if err != nil {
+		t.Fatalf("get_source(hn-comment): %v", err)
+	}
+	getSrcJSON, _ := json.Marshal(getSrcRes.StructuredContent)
+	var gsOut GetSourceOutput
+	if err := json.Unmarshal(getSrcJSON, &gsOut); err != nil {
+		t.Fatalf("unmarshal get_source output: %v", err)
+	}
+	if gsOut.Source.SourceType != "hn-comment" || gsOut.Source.StanceWeight != "direct-reply" || len(gsOut.ChunkIDs) != 1 {
+		t.Fatalf("unexpected hn get_source output: %+v", gsOut)
+	}
+
+	hnPassRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_passage",
+		Arguments: map[string]any{"id": "pg-hn-39912345"},
+	})
+	if err != nil {
+		t.Fatalf("get_passage(hn-comment): %v", err)
+	}
+	hnPassJSON, _ := json.Marshal(hnPassRes.StructuredContent)
+	var hpOut GetPassageOutput
+	if err := json.Unmarshal(hnPassJSON, &hpOut); err != nil {
+		t.Fatalf("unmarshal hn get_passage output: %v", err)
+	}
+	if hpOut.SourceType != "hn-comment" || hpOut.StanceWeight != "direct-reply" || hpOut.Section != "Founder Mode Discussion" {
+		t.Fatalf("unexpected hn get_passage output: %+v", hpOut)
 	}
 }

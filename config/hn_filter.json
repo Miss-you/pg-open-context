@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "min_words": 25,
+  "min_chars": 120,
+  "exclude_only_urls": true,
+  "exclude_only_quotes": true,
+  "boilerplate_phrases": [
+    "thanks",
+    "thank you",
+    "fixed",
+    "done",
+    "good point",
+    "good catch",
+    "yes",
+    "no",
+    "agreed",
+    "i agree",
+    "sorry",
+    "oops",
+    "you're right",
+    "that's right",
+    "changed",
+    "updated",
+    "removed",
+    "deleted",
+    "restored",
+    "reposted",
+    "duplicate",
+    "dupe"
+  ]
+}
