@@ -1,0 +1,21 @@
+{
+  "min_words": 30,
+  "min_chars": 150,
+  "drop_exact_phrases": [
+    "thanks",
+    "thank you",
+    "fixed",
+    "done",
+    "agreed",
+    "yes",
+    "no",
+    "good point",
+    "good catch",
+    "my mistake",
+    "you're right",
+    "that's right",
+    "fair point",
+    "true"
+  ],
+  "drop_url_only": true
+}

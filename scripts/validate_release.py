@@ -37,7 +37,8 @@ REQUIRED_CATALOG_FIELDS = (
     "footnote_count",
     "license",
 )
-FORBIDDEN_CATALOG_KEYS = {"body", "text", "full_text", "snippet", "excerpt", "footnotes"}
+FORBIDDEN_CATALOG_KEYS = {"body", "text", "full_text", "snippet", "excerpt", "footnotes", "comment_text"}
+REQUIRED_HN_EXTRA_FIELDS = ("story_id", "story_title", "story_url", "parent_id")
 VALID_PRECISIONS = {"day", "month", "year", "unknown"}
 SHA256_RE = re.compile(r"^[a-f0-9]{64}$")
 
@@ -119,13 +120,21 @@ def validate_secrets(files: list[str], errors: list[str], root: Path = ROOT) -> 
                 errors.append(f"{rel}: matched potential secret ({label})")
 
 
-def validate_catalog(errors: list[str], root: Path = ROOT) -> dict[str, int]:
-    catalog_path = root / "catalog" / "essays.jsonl"
+def _validate_jsonl_catalog(
+    relpath: str,
+    errors: list[str],
+    seen_ids: set[str],
+    root: Path,
+    *,
+    extra_required_fields: tuple[str, ...] = (),
+    expected_source_type: str = "",
+    expected_stance_weight: str = "",
+) -> list[dict]:
+    catalog_path = root / relpath
     if not catalog_path.is_file():
-        errors.append("catalog/essays.jsonl is missing")
-        return {"essays_catalog": 0}
+        errors.append(f"{relpath} is missing")
+        return []
 
-    seen_ids: set[str] = set()
     rows: list[dict] = []
     for lineno, line in enumerate(catalog_path.read_text(encoding="utf-8").splitlines(), 1):
         if not line.strip():
@@ -133,24 +142,28 @@ def validate_catalog(errors: list[str], root: Path = ROOT) -> dict[str, int]:
         try:
             row = json.loads(line)
         except json.JSONDecodeError as exc:
-            errors.append(f"catalog/essays.jsonl:{lineno}: invalid JSON ({exc})")
+            errors.append(f"{relpath}:{lineno}: invalid JSON ({exc})")
             continue
         rows.append(row)
 
-        for key in REQUIRED_CATALOG_FIELDS:
+        for key in (*REQUIRED_CATALOG_FIELDS, *extra_required_fields):
             if key not in row:
-                errors.append(f"catalog/essays.jsonl:{lineno}: missing required field '{key}'")
+                errors.append(f"{relpath}:{lineno}: missing required field '{key}'")
         forbidden = FORBIDDEN_CATALOG_KEYS.intersection(row)
         if forbidden:
-            errors.append(f"catalog/essays.jsonl:{lineno}: forbidden full-text keys present: {sorted(forbidden)}")
+            errors.append(f"{relpath}:{lineno}: forbidden full-text keys present: {sorted(forbidden)}")
 
         rid = str(row.get("id", ""))
         if rid in seen_ids:
-            errors.append(f"catalog/essays.jsonl:{lineno}: duplicate id '{rid}'")
+            errors.append(f"{relpath}:{lineno}: duplicate id '{rid}'")
         seen_ids.add(rid)
 
         if row.get("data_layer") != "structured":
             errors.append(f"{rid}: catalog row data_layer must be 'structured'")
+        if expected_source_type and row.get("source_type") != expected_source_type:
+            errors.append(f"{rid}: catalog row source_type must be '{expected_source_type}'")
+        if expected_stance_weight and row.get("stance_weight") != expected_stance_weight:
+            errors.append(f"{rid}: catalog row stance_weight must be '{expected_stance_weight}'")
         if row.get("published_at_precision") not in VALID_PRECISIONS:
             errors.append(f"{rid}: invalid published_at_precision '{row.get('published_at_precision')}'")
         if not SHA256_RE.match(str(row.get("source_snapshot_sha256", ""))):
@@ -159,13 +172,51 @@ def validate_catalog(errors: list[str], root: Path = ROOT) -> dict[str, int]:
             errors.append(f"{rid}: invalid content_sha256")
         if not str(row.get("source_url", "")).startswith(("https://", "http://")):
             errors.append(f"{rid}: invalid source_url")
+    return rows
 
-    return {
-        "essays_catalog": len(rows),
-        "essays_dated": sum(1 for r in rows if r.get("published_at")),
-        "essays_with_footnotes": sum(1 for r in rows if (r.get("footnote_count") or 0) > 0),
-        "essays_total_words": sum(int(r.get("word_count") or 0) for r in rows),
+
+def validate_catalog(errors: list[str], root: Path = ROOT) -> dict[str, int]:
+    seen_ids: set[str] = set()
+    essay_rows = _validate_jsonl_catalog(
+        "catalog/essays.jsonl",
+        errors,
+        seen_ids,
+        root,
+        expected_source_type="essay",
+        expected_stance_weight="direct",
+    )
+    hn_rows = _validate_jsonl_catalog(
+        "catalog/hn.jsonl",
+        errors,
+        seen_ids,
+        root,
+        extra_required_fields=REQUIRED_HN_EXTRA_FIELDS,
+        expected_source_type="hn-comment",
+        expected_stance_weight="direct-reply",
+    )
+
+    counts: dict[str, int] = {
+        "essays_catalog": len(essay_rows),
+        "essays_dated": sum(1 for r in essay_rows if r.get("published_at")),
+        "essays_with_footnotes": sum(1 for r in essay_rows if (r.get("footnote_count") or 0) > 0),
+        "essays_total_words": sum(int(r.get("word_count") or 0) for r in essay_rows),
+        "hn_catalog": len(hn_rows),
+        "hn_stories": len({r.get("story_id") for r in hn_rows if r.get("story_id")}),
+        "hn_total_words": sum(int(r.get("word_count") or 0) for r in hn_rows),
     }
+
+    filter_cfg_path = root / "config" / "hn_filter.json"
+    if filter_cfg_path.is_file():
+        try:
+            cfg = json.loads(filter_cfg_path.read_text(encoding="utf-8"))
+            counts["hn_filter_min_words"] = int(cfg["min_words"])
+            counts["hn_filter_min_chars"] = int(cfg["min_chars"])
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+            errors.append(f"config/hn_filter.json: invalid filter config ({exc})")
+    else:
+        errors.append("config/hn_filter.json is missing")
+
+    return counts
 
 
 def build_manifest(files: list[str], counts: dict[str, int], root: Path = ROOT) -> dict:

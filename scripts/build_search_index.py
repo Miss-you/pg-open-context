@@ -14,7 +14,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from chunker import chunk_derived_markdown, chunk_essay
+from chunker import chunk_derived_markdown, chunk_essay, chunk_hn_comment
 from pg_parser import parse_markdown_front_matter
 
 SCHEMA_VERSION = 1
@@ -194,6 +194,83 @@ def build_index(
             )
             total_chunks += 1
 
+    # 1b. Index raw HN comments from corpus/hn/*.md
+    hn_dir = root / "corpus" / "hn"
+    hn_files = sorted(hn_dir.glob("*.md")) if hn_dir.is_dir() else []
+    for path in hn_files:
+        raw_text = path.read_text(encoding="utf-8")
+        corpus_hasher.update(f"hn/{path.name}".encode("utf-8"))
+        corpus_hasher.update(hashlib.sha256(raw_text.encode("utf-8")).digest())
+        meta, body = parse_markdown_front_matter(raw_text)
+        source_id = meta["id"]
+        relpath = path.relative_to(root).as_posix()
+
+        conn.execute(
+            """
+            INSERT INTO sources VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                source_id,
+                meta.get("slug", path.stem),
+                meta.get("source_family", source_id),
+                meta.get("source_type", "hn-comment"),
+                meta["title"],
+                meta.get("author", "Paul Graham"),
+                meta.get("speaker_id", "pg"),
+                meta.get("stance_weight", "direct-reply"),
+                "raw",
+                meta.get("source_url", ""),
+                meta.get("published_at", ""),
+                meta.get("published_at_precision", "day"),
+                meta.get("snapshot_at", ""),
+                meta.get("source_snapshot_sha256", ""),
+                meta.get("content_sha256", ""),
+                int(meta.get("word_count", 0)),
+                int(meta.get("footnote_count", 0)),
+                meta.get("license", "LicenseRef-Original-Rights-Retained"),
+                relpath,
+            ),
+        )
+        raw_sources += 1
+
+        story_section = str(meta.get("story_title") or "").strip() or "Comment"
+        for chunk in chunk_hn_comment(source_id, body, section=story_section):
+            conn.execute(
+                """
+                INSERT INTO chunks (
+                    chunk_id, source_id, data_layer, source_type, title, section,
+                    author, speaker_id, stance_weight, source_family, source_url,
+                    published_at, published_at_precision, snapshot_at, source_snapshot_sha256,
+                    license, chunk_index, para_start, para_end, word_count, footnote_ids, text
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    chunk.chunk_id,
+                    source_id,
+                    "raw",
+                    meta.get("source_type", "hn-comment"),
+                    meta["title"],
+                    chunk.section,
+                    meta.get("author", "Paul Graham"),
+                    meta.get("speaker_id", "pg"),
+                    meta.get("stance_weight", "direct-reply"),
+                    meta.get("source_family", source_id),
+                    meta.get("source_url", ""),
+                    meta.get("published_at", ""),
+                    meta.get("published_at_precision", "day"),
+                    meta.get("snapshot_at", ""),
+                    meta.get("source_snapshot_sha256", ""),
+                    meta.get("license", "LicenseRef-Original-Rights-Retained"),
+                    chunk.chunk_index,
+                    chunk.para_start,
+                    chunk.para_end,
+                    chunk.word_count,
+                    json.dumps(chunk.footnote_ids),
+                    chunk.text,
+                ),
+            )
+            total_chunks += 1
+
     # 2. Index derived notes from context/*.md (if any)
     context_dir = root / "context"
     context_files = sorted(context_dir.glob("*.md")) if context_dir.is_dir() else []
@@ -271,43 +348,57 @@ def build_index(
             total_chunks += 1
 
     # 3. Index structured catalog entries if no raw source exists for them (discovery fallback)
-    catalog_path = root / "catalog" / "essays.jsonl"
-    catalog_sha256 = sha256_file(catalog_path) if catalog_path.is_file() else ""
-    if catalog_path.is_file():
+    catalog_paths = [
+        p for p in (root / "catalog" / "essays.jsonl", root / "catalog" / "hn.jsonl") if p.is_file()
+    ]
+    if len(catalog_paths) == 1:
+        catalog_sha256 = sha256_file(catalog_paths[0])
+    elif catalog_paths:
+        cat_hasher = hashlib.sha256()
+        for cp in catalog_paths:
+            cat_hasher.update(cp.name.encode("utf-8"))
+            cat_hasher.update(hashlib.sha256(cp.read_bytes()).digest())
+        catalog_sha256 = cat_hasher.hexdigest()
+    else:
+        catalog_sha256 = ""
+
+    if catalog_paths:
         existing_ids = {row[0] for row in conn.execute("SELECT id FROM sources").fetchall()}
-        for line in catalog_path.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            row = json.loads(line)
-            if row["id"] in existing_ids:
-                continue
-            conn.execute(
-                """
-                INSERT INTO sources VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                """,
-                (
-                    row["id"],
-                    row["slug"],
-                    row.get("source_family", row["id"]),
-                    row.get("source_type", "essay"),
-                    row["title"],
-                    row.get("author", "Paul Graham"),
-                    "",
-                    "not-evidence",
-                    "structured",
-                    row.get("source_url", ""),
-                    row.get("published_at", ""),
-                    row.get("published_at_precision", "unknown"),
-                    row.get("snapshot_at", ""),
-                    row.get("source_snapshot_sha256", ""),
-                    row.get("content_sha256", ""),
-                    int(row.get("word_count", 0)),
-                    int(row.get("footnote_count", 0)),
-                    "CC0-1.0",
-                    row.get("corpus_relpath", ""),
-                ),
-            )
-            structured_sources += 1
+        for catalog_path in catalog_paths:
+            for line in catalog_path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                if row["id"] in existing_ids:
+                    continue
+                existing_ids.add(row["id"])
+                conn.execute(
+                    """
+                    INSERT INTO sources VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        row["id"],
+                        row["slug"],
+                        row.get("source_family", row["id"]),
+                        row.get("source_type", "essay"),
+                        row["title"],
+                        row.get("author", "Paul Graham"),
+                        "",
+                        "not-evidence",
+                        "structured",
+                        row.get("source_url", ""),
+                        row.get("published_at", ""),
+                        row.get("published_at_precision", "unknown"),
+                        row.get("snapshot_at", ""),
+                        row.get("source_snapshot_sha256", ""),
+                        row.get("content_sha256", ""),
+                        int(row.get("word_count", 0)),
+                        int(row.get("footnote_count", 0)),
+                        "CC0-1.0",
+                        row.get("corpus_relpath", ""),
+                    ),
+                )
+                structured_sources += 1
 
     # Rebuild FTS5 index from chunks table
     conn.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild')")

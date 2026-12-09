@@ -76,9 +76,46 @@ def render_essays_page(essays: list[dict]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def render_root_index(essays: list[dict], context_files: list[Path]) -> str:
-    years = [str(r["published_at"])[:4] for r in essays if str(r.get("published_at") or "")[:4].isdigit()]
-    span = f"{min(years)}–{max(years)}" if years else "—"
+def render_hn_page(hn_comments: list[dict]) -> str:
+    unique_stories = len({r.get("story_id") for r in hn_comments if r.get("story_id")})
+    total_words = sum(int(r.get("word_count") or 0) for r in hn_comments)
+    lines = [
+        GENERATED_HEADER,
+        "",
+        "# Paul Graham Hacker News Comments Catalog",
+        "",
+        f"共收录 **{len(hn_comments)}** 条来自 Hacker News `pg` 账号的高质量公开评论目录（覆盖 {unique_stories:,} 个主题帖、约 {total_words:,} 词，`stance_weight: direct-reply`）。",
+        "",
+        "- **版权边界**：本页仅包含纯事实性目录元数据（CC0 1.0），不包含评论正文。请先在本地运行 `python3 scripts/fetch_hn.py` 拉取评论正文到 `.gitignore` 忽略的 `corpus/hn/`。",
+        "- **机器可读**：[`catalog/hn.jsonl`](../catalog/hn.jsonl)",
+    ]
+    for year, rows in by_year(hn_comments):
+        lines.extend([
+            "",
+            f"## {year} ({len(rows)})",
+            "",
+            "| Date | Story | ID | Words |",
+            "| --- | --- | --- | ---: |",
+        ])
+        for row in rows:
+            pub = row.get("published_at") or "—"
+            label = escape_cell(row.get("story_title") or row.get("title") or row["id"])
+            url = row["source_url"]
+            lines.append(
+                f"| {pub} | [{label}]({url}) | `{row['id']}` | {row.get('word_count', 0):,} |"
+            )
+    return "\n".join(lines) + "\n"
+
+
+def render_root_index(
+    essays: list[dict],
+    hn_comments: list[dict],
+    context_files: list[Path],
+) -> str:
+    essay_years = [str(r["published_at"])[:4] for r in essays if str(r.get("published_at") or "")[:4].isdigit()]
+    essay_span = f"{min(essay_years)}–{max(essay_years)}" if essay_years else "—"
+    hn_years = [str(r["published_at"])[:4] for r in hn_comments if str(r.get("published_at") or "")[:4].isdigit()]
+    hn_span = f"{min(hn_years)}–{max(hn_years)}" if hn_years else "—"
     lines = [
         GENERATED_HEADER,
         "",
@@ -90,13 +127,15 @@ def render_root_index(essays: list[dict], context_files: list[Path]) -> str:
         "",
         "| Layer | Directory | Items | License | Notes |",
         "| --- | --- | ---: | --- | --- |",
-        f"| `structured` | [`catalog/essays.jsonl`](catalog/essays.jsonl) | {len(essays)} | CC0 1.0 | Essays 目录（{span}），仅事实元数据 |",
+        f"| `structured` | [`catalog/essays.jsonl`](catalog/essays.jsonl) | {len(essays)} | CC0 1.0 | Essays 目录（{essay_span}），仅事实元数据 |",
+        f"| `structured` | [`catalog/hn.jsonl`](catalog/hn.jsonl) | {len(hn_comments)} | CC0 1.0 | HN `pg` 评论目录（{hn_span}，`direct-reply`），仅事实元数据 |",
         f"| `derived` | `context/` | {len(context_files)} | CC BY 4.0 | 自建阅读地图与导读笔记（非 PG 原话） |",
         "| `raw` | `corpus/`（本地 `.gitignore`） | 本地拉取 | Original Rights Retained | 原文全文，不随公开仓库分发 |",
         "",
         "## 导航页面",
         "",
         f"- [Paul Graham Essays Catalog](index/essays.md)（{len(essays)} 篇）",
+        f"- [Paul Graham Hacker News Comments Catalog](index/hn.md)（{len(hn_comments)} 条）",
     ]
     if context_files:
         lines.extend(["", "## Derived Notes (`context/`)", ""])
@@ -108,11 +147,13 @@ def render_root_index(essays: list[dict], context_files: list[Path]) -> str:
 
 def expected_pages(root: Path = ROOT) -> dict[str, str]:
     essays = read_jsonl(root / "catalog" / "essays.jsonl")
+    hn_comments = read_jsonl(root / "catalog" / "hn.jsonl")
     context_dir = root / "context"
     context_files = sorted(context_dir.glob("*.md")) if context_dir.is_dir() else []
     return {
         "index/essays.md": render_essays_page(essays),
-        "INDEX.md": render_root_index(essays, context_files),
+        "index/hn.md": render_hn_page(hn_comments),
+        "INDEX.md": render_root_index(essays, hn_comments, context_files),
     }
 
 
