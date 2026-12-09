@@ -216,3 +216,80 @@ def chunk_derived_markdown(
                 )
             )
     return chunks
+
+
+def chunk_hn_comment(
+    source_id: str,
+    markdown_body: str,
+    *,
+    section: str = "Comment",
+    target_words: int = 420,
+    max_words: int = 560,
+) -> list[Chunk]:
+    """Chunk an HN comment on demand: single chunk for short comments, paragraph-grouped for long ones."""
+    body = markdown_body.strip()
+    lines = body.splitlines()
+    if lines and lines[0].startswith("# "):
+        body = "\n".join(lines[1:]).strip()
+
+    paras = [p.strip() for p in re.split(r"\n\s*\n", body) if p.strip()]
+    if not paras:
+        return []
+
+    sec_label = section.strip() or "Comment"
+    total_words = sum(count_words(p) for p in paras)
+    if total_words <= max_words:
+        full_text = "\n\n".join(paras)
+        return [
+            Chunk(
+                chunk_id=f"{source_id}#p001-p{len(paras):03d}",
+                source_id=source_id,
+                section=sec_label,
+                chunk_index=1,
+                para_start=1,
+                para_end=len(paras),
+                word_count=count_words(full_text),
+                footnote_ids=[],
+                text=full_text,
+            )
+        ]
+
+    chunks: list[Chunk] = []
+    chunk_idx = 0
+    current_paras: list[tuple[int, str]] = []
+    current_words = 0
+
+    def flush() -> None:
+        nonlocal chunk_idx, current_paras, current_words
+        if not current_paras:
+            return
+        chunk_idx += 1
+        p_start = current_paras[0][0]
+        p_end = current_paras[-1][0]
+        full_text = "\n\n".join(text for _, text in current_paras)
+        chunks.append(
+            Chunk(
+                chunk_id=f"{source_id}#p{p_start:03d}-p{p_end:03d}",
+                source_id=source_id,
+                section=sec_label,
+                chunk_index=chunk_idx,
+                para_start=p_start,
+                para_end=p_end,
+                word_count=count_words(full_text),
+                footnote_ids=[],
+                text=full_text,
+            )
+        )
+        current_paras = []
+        current_words = 0
+
+    for p_idx, para in enumerate(paras, 1):
+        p_words = count_words(para)
+        if current_paras and (
+            current_words >= target_words or current_words + p_words > max_words
+        ):
+            flush()
+        current_paras.append((p_idx, para))
+        current_words += p_words
+    flush()
+    return chunks

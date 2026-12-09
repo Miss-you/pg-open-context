@@ -9,9 +9,11 @@
 | Layer | Directory | Items | License | Notes |
 | --- | --- | ---: | --- | --- |
 | `structured` | [`catalog/essays.jsonl`](catalog/essays.jsonl) | 235 | CC0 1.0 | Essays 目录（1993–2026），仅事实元数据 |
+| `structured` | [`catalog/hn.jsonl`](catalog/hn.jsonl) | 5044 | CC0 1.0 | HN `pg` 评论目录（2007–2024，`direct-reply`），仅事实元数据 |
 | `derived` | `context/` | 0 | CC BY 4.0 | 自建阅读地图与导读笔记（非 PG 原话） |
 | `raw` | `corpus/`（本地 `.gitignore`） | 本地拉取 | Original Rights Retained | 原文全文，不随公开仓库分发 |
 
 ## 导航页面
 
 - [Paul Graham Essays Catalog](index/essays.md)（235 篇）
+- [Paul Graham Hacker News Comments Catalog](index/hn.md)（5044 条）
