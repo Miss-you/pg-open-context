@@ -12,13 +12,20 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from build_index import expected_pages
+from build_index import (
+    ESSAY_HN_FOLLOWUPS_REL,
+    expected_pages,
+    match_hn_comments_to_essays,
+    render_essay_hn_followups,
+    validate_pages,
+    write_pages,
+)
 from build_search_index import build_index
 from chunker import chunk_essay, chunk_hn_comment
 from hn_parser import render_hn_markdown
-from pg_parser import render_essay_markdown
+from pg_parser import parse_markdown_front_matter, render_essay_markdown
 from search import search_sqlite
-from validate_release import validate_catalog
+from validate_release import validate_catalog, validate_context_files
 
 
 class TestPipeline(unittest.TestCase):
@@ -228,6 +235,218 @@ class TestPipeline(unittest.TestCase):
             bad_errors: list[str] = []
             validate_catalog(bad_errors, tmp_root)
             self.assertTrue(any("forbidden full-text keys" in e for e in bad_errors))
+
+    def test_render_essay_hn_followups_deterministic_and_body_free(self) -> None:
+        essays = [
+            {
+                "id": "pg-essay-ds",
+                "slug": "ds",
+                "title": "Do Things that Don't Scale",
+                "published_at": "2013-07",
+                "snapshot_at": "2026-12-08",
+                "source_url": "https://paulgraham.com/ds.html",
+            },
+            {
+                "id": "pg-essay-foundermode",
+                "slug": "foundermode",
+                "title": "Founder Mode",
+                "published_at": "2024-09",
+                "snapshot_at": "2026-12-08",
+                "source_url": "https://paulgraham.com/foundermode.html",
+            },
+        ]
+        hn_comments = [
+            {
+                "id": "pg-hn-202",
+                "story_url": "https://www.paulgraham.com/foundermode.HTML",
+                "story_title": "Founder Mode",
+                "published_at": "2024-09-03",
+                "snapshot_at": "2026-12-09",
+                "word_count": 55,
+                "source_url": "https://news.ycombinator.com/item?id=202",
+            },
+            {
+                "id": "pg-hn-201",
+                "story_url": "https://paulgraham.com/foundermode.html",
+                "story_title": "Founder Mode",
+                "published_at": "2024-09-02",
+                "snapshot_at": "2026-12-09",
+                "word_count": 40,
+                "source_url": "https://news.ycombinator.com/item?id=201",
+            },
+            {
+                "id": "pg-hn-101",
+                "story_url": "https://paulgraham.com/ds.html",
+                "story_title": "Do Things that Don't Scale",
+                "published_at": "2013-07-10",
+                "snapshot_at": "2026-12-09",
+                "word_count": 62,
+                "source_url": "https://news.ycombinator.com/item?id=101",
+            },
+            {
+                "id": "pg-hn-999",
+                "story_url": "https://example.com/unrelated.html",
+                "story_title": "Unrelated",
+                "published_at": "2024-01-01",
+                "snapshot_at": "2026-12-09",
+                "word_count": 50,
+                "source_url": "https://news.ycombinator.com/item?id=999",
+            },
+        ]
+
+        groups = match_hn_comments_to_essays(essays, hn_comments)
+        self.assertEqual([g[0]["id"] for g in groups], ["pg-essay-foundermode", "pg-essay-ds"])
+        self.assertEqual([c["id"] for c in groups[0][1]], ["pg-hn-201", "pg-hn-202"])
+
+        rendered = render_essay_hn_followups(essays, hn_comments)
+        meta, body = parse_markdown_front_matter(rendered)
+        self.assertEqual(meta["id"], "pg-context-essay-hn-followups")
+        self.assertEqual(meta["data_layer"], "derived")
+        self.assertEqual(meta["stance_weight"], "secondary-only")
+        self.assertEqual(meta["license"], "CC-BY-4.0")
+        self.assertEqual(meta["snapshot_at"], "2026-12-09")
+        self.assertTrue(meta["attribution_note"])
+        self.assertIn("<!-- provenance:start -->", body)
+        self.assertIn("`pg-hn-201`", body)
+        self.assertIn("`pg-hn-101`", body)
+        self.assertNotIn("pg-hn-999", body)
+
+    def test_expected_pages_and_validate_context_under_tmp_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            (tmp_root / "catalog").mkdir(parents=True)
+            (tmp_root / "context").mkdir(parents=True)
+
+            essay_row = {
+                "id": "pg-essay-ds",
+                "slug": "ds",
+                "source_family": "pg-essay-ds",
+                "source_type": "essay",
+                "title": "Do Things that Don't Scale",
+                "author": "Paul Graham",
+                "speaker_id": "pg",
+                "stance_weight": "direct",
+                "data_layer": "structured",
+                "source_url": "https://paulgraham.com/ds.html",
+                "published_at": "2013-07",
+                "published_at_precision": "month",
+                "snapshot_at": "2026-12-09",
+                "source_snapshot_sha256": "a" * 64,
+                "content_sha256": "b" * 64,
+                "word_count": 30,
+                "footnote_count": 1,
+                "license": "LicenseRef-Original-Rights-Retained",
+            }
+            hn_row = {
+                "id": "pg-hn-101",
+                "slug": "101",
+                "source_family": "pg-hn-story-100",
+                "source_type": "hn-comment",
+                "title": "Re: Do Things that Don't Scale",
+                "author": "Paul Graham",
+                "speaker_id": "pg",
+                "stance_weight": "direct-reply",
+                "data_layer": "structured",
+                "source_url": "https://news.ycombinator.com/item?id=101",
+                "published_at": "2013-07-10",
+                "published_at_precision": "day",
+                "snapshot_at": "2026-12-09",
+                "source_snapshot_sha256": "c" * 64,
+                "content_sha256": "d" * 64,
+                "word_count": 45,
+                "footnote_count": 0,
+                "license": "LicenseRef-Original-Rights-Retained",
+                "story_id": "100",
+                "story_title": "Do Things that Don't Scale",
+                "story_url": "https://paulgraham.com/ds.html",
+                "parent_id": "100",
+            }
+            (tmp_root / "catalog" / "essays.jsonl").write_text(json.dumps(essay_row) + "\n", encoding="utf-8")
+            (tmp_root / "catalog" / "hn.jsonl").write_text(json.dumps(hn_row) + "\n", encoding="utf-8")
+
+            valid_context = (
+                "---\n"
+                'id: "pg-context-reading-map"\n'
+                'title: "Custom Reading Map Title"\n'
+                'author: "Community / AI"\n'
+                'speaker_id: ""\n'
+                'source_family: "pg-context-reading-map"\n'
+                'source_type: "context"\n'
+                'data_layer: "derived"\n'
+                'stance_weight: "secondary-only"\n'
+                'license: "CC-BY-4.0"\n'
+                'published_at: "2026-12-10"\n'
+                'published_at_precision: "day"\n'
+                'snapshot_at: "2026-12-10"\n'
+                'source_url: "https://github.com/Miss-you/pg-open-context/blob/main/context/reading-map.md"\n'
+                'attribution_note: "Secondary reading aid (CC-BY-4.0)."\n'
+                "---\n\n"
+                "<!-- provenance:start -->\n"
+                "> Secondary note.\n"
+                "<!-- provenance:end -->\n\n"
+                "## Startups\n\n"
+                "- `pg-essay-ds` and `pg-hn-101`\n"
+            )
+            (tmp_root / "context" / "reading-map.md").write_text(valid_context, encoding="utf-8")
+
+            # expected_pages must work on non-default tmp_root with context/*.md present
+            pages = expected_pages(tmp_root)
+            self.assertIn(ESSAY_HN_FOLLOWUPS_REL, pages)
+            self.assertIn("- [Custom Reading Map Title](context/reading-map.md)", pages["INDEX.md"])
+            self.assertIn(f"({ESSAY_HN_FOLLOWUPS_REL})", pages["INDEX.md"])
+
+            # Single-pass write_pages should immediately satisfy validate_pages
+            write_pages(tmp_root)
+            page_errors: list[str] = []
+            validate_pages(page_errors, tmp_root)
+            self.assertEqual(page_errors, [])
+
+            # validate_context_files passes on both reading-map.md and generated essay-hn-followups.md
+            ctx_errors: list[str] = []
+            ctx_count = validate_context_files(ctx_errors, tmp_root)
+            self.assertEqual(ctx_errors, [])
+            self.assertEqual(ctx_count, 2)
+
+            # build_search_index indexes derived context files cleanly
+            db_path = tmp_root / "data" / "index.sqlite"
+            manifest_path = tmp_root / "data" / "local-index-manifest.json"
+            manifest = build_index(root=tmp_root, db_path=db_path, manifest_path=manifest_path)
+            self.assertEqual(manifest["counts"]["derived_sources"], 2)
+
+            # Stale generated followups file is caught by validate_pages
+            (tmp_root / ESSAY_HN_FOLLOWUPS_REL).write_text("stale\n", encoding="utf-8")
+            stale_errors: list[str] = []
+            validate_pages(stale_errors, tmp_root)
+            self.assertTrue(any(ESSAY_HN_FOLLOWUPS_REL in e for e in stale_errors))
+
+            # Invalid context front matter and unknown essay reference are caught
+            bad_context = (
+                "---\n"
+                'id: "pg-context-bad"\n'
+                'title: "Bad Context"\n'
+                'source_type: "context"\n'
+                'data_layer: "raw"\n'
+                'stance_weight: "direct"\n'
+                'license: "MIT"\n'
+                'published_at: "2026-12-10"\n'
+                'snapshot_at: "2026-12-10"\n'
+                'source_url: "https://example.com/bad"\n'
+                'attribution_note: ""\n'
+                'body: "forbidden"\n'
+                "---\n\n"
+                "Missing provenance and unknown `pg-essay-doesnotexist`.\n"
+            )
+            (tmp_root / "context" / "bad.md").write_text(bad_context, encoding="utf-8")
+            bad_errors: list[str] = []
+            validate_context_files(bad_errors, tmp_root)
+            joined = "\n".join(bad_errors)
+            self.assertIn("data_layer must be 'derived'", joined)
+            self.assertIn("stance_weight must be 'secondary-only'", joined)
+            self.assertIn("license must be 'CC-BY-4.0'", joined)
+            self.assertIn("missing or empty required front-matter field 'attribution_note'", joined)
+            self.assertIn("forbidden full-text keys in front matter", joined)
+            self.assertIn("missing provenance banner", joined)
+            self.assertIn("unknown essay id 'pg-essay-doesnotexist'", joined)
 
 
 if __name__ == "__main__":

@@ -12,12 +12,13 @@
     "hn_stories": 3034,
     "hn_total_words": 353031,
     "hn_filter_min_words": 30,
-    "hn_filter_min_chars": 150
+    "hn_filter_min_chars": 150,
+    "context_notes": 2
   },
   "licenses": {
     "MIT": 45,
     "CC0-1.0": 9,
-    "CC-BY-4.0": 1
+    "CC-BY-4.0": 3
   },
   "files": [
     {
@@ -88,8 +89,8 @@
     },
     {
       "path": "INDEX.md",
-      "bytes": 977,
-      "sha256": "5cf43cdab80dc32ef337a15b7dc8d2e59facc3878cdf7960dc2fc4aa7f17f647",
+      "bytes": 1225,
+      "sha256": "7babae25a5a1388f4557cdbe9f41eeba7ec3240781c17d24895a6ae1c9b5be57",
       "license": "CC0-1.0"
     },
     {
@@ -168,6 +169,18 @@
       "path": "context/.gitkeep",
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "license": "CC-BY-4.0"
+    },
+    {
+      "path": "context/essay-hn-followups.md",
+      "bytes": 67644,
+      "sha256": "21d555759d226fec0b72722cb9d8d52b6102b068fcf0872960398b692f8c85a2",
+      "license": "CC-BY-4.0"
+    },
+    {
+      "path": "context/reading-map.md",
+      "bytes": 16013,
+      "sha256": "5de43590300b8aaac24d93738a98eeaa994f53d92120ab5ab3eb3923b2f6b202",
       "license": "CC-BY-4.0"
     },
     {
@@ -262,8 +275,8 @@
     },
     {
       "path": "scripts/build_index.py",
-      "bytes": 8207,
-      "sha256": "68208d7f3a0413b868177d23af2660d21579dbb4b7fa66e42dcf3e96fa52b380",
+      "bytes": 15005,
+      "sha256": "b05ec6d91cdf2c7fe5470acdf7d9b71fe10c131a0f853f951c17276a320bb12d",
       "license": "MIT"
     },
     {
@@ -316,8 +329,8 @@
     },
     {
       "path": "scripts/validate_release.py",
-      "bytes": 10236,
-      "sha256": "c222dff55d097fd93a415d9c782f3341737e130ab5aae734be8586f5ad338ff7",
+      "bytes": 13442,
+      "sha256": "ab6f9112863eb63edff73d0c4724ffb6169af85355de9301c5083375fe274e08",
       "license": "MIT"
     },
     {
@@ -346,8 +359,8 @@
     },
     {
       "path": "tests/test_pipeline.py",
-      "bytes": 10728,
-      "sha256": "b3934573497218ba2f4aea2ff79066b7b74ce40870777a1ee1564eaa4ec2fd42",
+      "bytes": 20809,
+      "sha256": "06d26216dffcc257c1a745ee66c24870342326c3480f09f14492d538c3f018ce",
       "license": "MIT"
     }
   ]
